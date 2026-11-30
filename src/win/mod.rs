@@ -44,6 +44,34 @@ pub fn main() {
                 selftest::test_replay(&out, fps);
                 return;
             }
+            "--test-media" => {
+                let dir = args.get(1).cloned().unwrap_or_else(|| "media-test".into());
+                let num = |i: usize, d: u32| args.get(i).and_then(|f| f.parse().ok()).unwrap_or(d);
+                selftest::test_media(&dir, num(2, 30) as u64, num(3, 60), num(4, 60));
+                return;
+            }
+            "--test-retune" => {
+                selftest::test_retune(args.get(1).map(String::as_str).unwrap_or("media-test"));
+                return;
+            }
+            "--render-settings" => {
+                // reads settings.ini but never writes it
+                let mut cfg = crate::config::Config::load();
+                if args.iter().any(|s| s == "replay-on") {
+                    cfg.replay = true;
+                }
+                app::init_for_preview(cfg);
+                let out = args.get(1).cloned().unwrap_or_else(|| "settings.png".into());
+                let tab = args.get(2).and_then(|t| t.parse().ok()).unwrap_or(2);
+                settings::render_png(&out, tab, args.get(3).map(String::as_str).unwrap_or(""));
+                return;
+            }
+            "--analyze" => {
+                if let Some(i) = args.get(1) {
+                    println!("{}", media::analyze(i, 0, 0));
+                }
+                return;
+            }
             "--hdr-info" => {
                 let dir = std::env::temp_dir();
                 let path = dir.join("aperture-hdr.txt");

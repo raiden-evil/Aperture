@@ -266,7 +266,7 @@ impl App {
         let path = std::path::Path::new(&self.cfg.video_folder).join(format!("Aperture Recording {}.mp4", output::timestamp()));
         self.rec_starting = true;
         self.refresh_tray();
-        let (fps, res) = (self.cfg.fps, self.cfg.res);
+        let (fps, res) = (self.cfg.rec_fps, self.cfg.rec_res);
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(250)); // let the overlay vanish first
             media::start_record(a, path, fps, res);
@@ -310,7 +310,7 @@ impl App {
             let (x, y, w, h) = self.primary;
             let area = if self.wayland { media::Area::Monitor { crop: None, mon_w: w, mon_h: h } } else { media::Area::X11 { x, y, w, h } };
             self.replay_starting = true;
-            let (secs, fps, res, dir) = (self.cfg.replay_secs, self.cfg.fps, self.cfg.res, Config::replay_dir());
+            let (secs, fps, res, dir) = (self.cfg.replay_secs, self.cfg.replay_fps, self.cfg.replay_res, Config::replay_dir());
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(if restart { 1500 } else { 0 })); // old pipeline lets go of the files
                 media::start_replay(area, secs, fps, res, dir);

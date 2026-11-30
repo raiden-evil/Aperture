@@ -41,10 +41,14 @@ enum Hit {
     ClipMinus,
     ClipPlus,
     ClipEdit,
-    FpsMinus,
-    FpsPlus,
-    FpsEdit,
-    Res(u32),
+    RecFpsMinus,
+    RecFpsPlus,
+    RecFpsEdit,
+    RecRes(u32),
+    ReplayFpsMinus,
+    ReplayFpsPlus,
+    ReplayFpsEdit,
+    ReplayRes(u32),
     WarnPlain,
     ConfirmYes,
     ConfirmNo,
@@ -58,7 +62,8 @@ enum Hit {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Field {
     Clip,
-    Fps,
+    RecFps,
+    ReplayFps,
 }
 struct Edit {
     field: Field,
@@ -325,6 +330,36 @@ pub unsafe fn show() {
     st.load_thumbs();
     ShowWindow(hwnd, SW_SHOW);
     force_foreground(hwnd);
+}
+
+/// Dev helper (`--render-settings <out.png> [tab] [hover]`): paints the settings
+/// window off-screen at 100 % scale, optionally with a number field being edited
+/// (hover "edit") or the replay row hovered (hover "replay").
+pub unsafe fn render_png(out: &str, tab: u8, hover: &str) {
+    let cls = wz("AperturePreview");
+    let wc = WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), hInstance: app().hinst, lpszClassName: cls.as_ptr(), ..std::mem::zeroed() };
+    RegisterClassW(&wc);
+    let hwnd = CreateWindowExW(0, cls.as_ptr(), null(), WS_POPUP, 0, 0, W as i32, H as i32, null_mut(), null_mut(), app().hinst, null());
+    let mut st = Settings {
+        hwnd,
+        s: 1.0,
+        hover: (hover == "replay").then_some(Hit::Replay),
+        items: Vec::new(),
+        thumbs: Vec::new(),
+        back: None,
+        tracking: false,
+        autostart: false,
+        tab,
+        recording: None,
+        edit: (hover == "edit").then(|| Edit { field: Field::ReplayFps, text: "75".into(), fresh: false }),
+        confirm: None,
+    };
+    let Some(target) = Dib::new(W as i32, H as i32) else { return };
+    st.paint(target.dc);
+    let px = std::slice::from_raw_parts(target.bits, (W * H) as usize).iter().map(|p| p | 0xFF00_0000).collect();
+    let img = Img { w: W as i32, h: H as i32, px, alpha: false };
+    let _ = std::fs::write(out, encode_png(&img));
+    DestroyWindow(hwnd);
 }
 
 pub unsafe fn refresh() {
@@ -702,82 +737,84 @@ impl Settings {
         let p = pal();
         let hv = self.hover;
         let right = rx + rwid - 14.0;
-        // replay toggle
-        let y = py + 8.0;
-        if hv == Some(Hit::Replay) {
-            g.fill(&Path::rrect4(rx + 1.0, py + 1.0, rwid - 2.0, 62.0, 13.0, 13.0, 0.0, 0.0), p.hover);
-        }
-        icons::draw(g, Icon::Record, rx + 14.0, y + 14.0, 24.0);
-        g.text("Replay clips", rx + 48.0, y + 8.0, 220.0, 18.0, 13.5, p.text, SEMI);
-        g.text(&format!("Keeps the last {} ready to save", config::fmt_secs(cfg.replay_secs)), rx + 48.0, y + 28.0, 220.0, 16.0, 11.0, p.text3, 0);
-        toggle(g, right - 44.0, y + 16.0, cfg.replay);
-        items.push((Hit::Replay, [rx, py, rwid, 64.0]));
-        g.line(rx + 14.0, py + 64.0, right, py + 64.0, p.divider, 1.0);
-
-        // clip length stepper
         let edit = self.edit.as_ref();
-        let y = py + 64.0;
-        g.text("Clip length", rx + 16.0, y, 160.0, 48.0, 13.0, p.text, 0);
-        let clip_edit = edit.filter(|e| e.field == Field::Clip);
-        stepper(g, items, right, y + 10.0, &config::fmt_secs(cfg.replay_secs), clip_edit, (Hit::ClipMinus, Hit::ClipEdit, Hit::ClipPlus), hv);
-        if clip_edit.is_some() {
-            g.text("e.g. 90, 2m, 1:30", rx + 16.0, y + 30.0, 120.0, 14.0, 10.0, p.text3, 0);
+        const ROW: f32 = 42.0;
+        let divider = |y: f32| g.line(rx + 14.0, y, right, y, p.divider, 1.0);
+        // label on the left of a row; while its number is being typed, a hint goes under it
+        let label = |y: f32, text: &str, hint: Option<String>| match hint {
+            Some(hint) => {
+                g.text(text, rx + 16.0, y + 4.0, 160.0, 20.0, 13.0, p.text, 0);
+                g.text(&hint, rx + 16.0, y + 24.0, 140.0, 14.0, 10.0, p.text3, 0);
+            }
+            None => g.text(text, rx + 16.0, y, 160.0, ROW, 13.0, p.text, 0),
+        };
+        let fps_hint = || format!("{} to {}", config::FPS_MIN, config::FPS_MAX);
+        let res_row = |items: &mut Vec<(Hit, [f32; 4])>, y: f32, cur: u32, hit: fn(u32) -> Hit| {
+            label(y, "Resolution", None);
+            let labels: Vec<(String, Hit)> = config::RES_STEPS.iter().map(|r| (if *r == 0 { "Native".to_string() } else { format!("{r}p") }, hit(*r))).collect();
+            let refs: Vec<(&str, Hit)> = labels.iter().map(|(l, h)| (l.as_str(), *h)).collect();
+            let sel = config::RES_STEPS.iter().position(|r| *r == cur).unwrap_or(usize::MAX);
+            let sw = 226.0;
+            segmented(g, items, right - sw, y + 8.0, sw, 26.0, &refs, sel, hv);
+        };
+
+        // ---- screen recording
+        let mut y = py + 10.0;
+        section(g, rx + 14.0, y, "SCREEN RECORDING");
+        y += 18.0;
+        let e = edit.filter(|e| e.field == Field::RecFps);
+        label(y, "Frame rate", e.map(|_| fps_hint()));
+        stepper(g, items, right, y + 7.0, &format!("{} fps", cfg.rec_fps), e, (Hit::RecFpsMinus, Hit::RecFpsEdit, Hit::RecFpsPlus), hv);
+        y += ROW;
+        divider(y);
+        res_row(items, y, cfg.rec_res, Hit::RecRes);
+        y += ROW;
+
+        // ---- replay clips
+        y += 8.0;
+        section(g, rx + 14.0, y, "REPLAY CLIPS");
+        y += 18.0;
+        if hv == Some(Hit::Replay) {
+            g.fill(&Path::rrect(rx + 6.0, y, rwid - 12.0, 50.0, 8.0), p.hover);
         }
-        g.line(rx + 14.0, y + 48.0, right, y + 48.0, p.divider, 1.0);
+        icons::draw(g, Icon::Record, rx + 14.0, y + 13.0, 24.0);
+        g.text("Replay clips", rx + 48.0, y + 7.0, 220.0, 18.0, 13.5, p.text, SEMI);
+        let sub = if cfg.replay {
+            let r = crate::media::primary_rect();
+            let (w, h) = crate::media::scaled_size((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32, cfg.replay_res);
+            let mb = crate::media::bitrate(w, h, cfg.replay_fps) as u64 * (cfg.replay_secs as u64 + 8) / 8 / 1_000_000;
+            format!("Keeps the last {} · ~{mb} MB of disk", config::fmt_secs(cfg.replay_secs))
+        } else {
+            format!("Keeps the last {} ready to save", config::fmt_secs(cfg.replay_secs))
+        };
+        g.text(&sub, rx + 48.0, y + 26.0, right - 60.0 - rx - 48.0, 16.0, 11.0, p.text3, 0);
+        toggle(g, right - 44.0, y + 13.0, cfg.replay);
+        items.push((Hit::Replay, [rx, y, rwid, 50.0]));
+        y += 50.0;
+        divider(y);
+        let e = edit.filter(|e| e.field == Field::Clip);
+        label(y, "Clip length", e.map(|_| "e.g. 90, 2m, 1:30".to_string()));
+        stepper(g, items, right, y + 7.0, &config::fmt_secs(cfg.replay_secs), e, (Hit::ClipMinus, Hit::ClipEdit, Hit::ClipPlus), hv);
+        y += ROW;
+        divider(y);
+        let e = edit.filter(|e| e.field == Field::ReplayFps);
+        label(y, "Frame rate", e.map(|_| fps_hint()));
+        stepper(g, items, right, y + 7.0, &format!("{} fps", cfg.replay_fps), e, (Hit::ReplayFpsMinus, Hit::ReplayFpsEdit, Hit::ReplayFpsPlus), hv);
+        y += ROW;
+        divider(y);
+        res_row(items, y, cfg.replay_res, Hit::ReplayRes);
+        y += ROW;
+        divider(y);
 
-        // frame rate stepper
-        let y = py + 112.0;
-        g.text("Frame rate", rx + 16.0, y, 160.0, 48.0, 13.0, p.text, 0);
-        let fps_edit = edit.filter(|e| e.field == Field::Fps);
-        stepper(g, items, right, y + 10.0, &format!("{} fps", cfg.fps), fps_edit, (Hit::FpsMinus, Hit::FpsEdit, Hit::FpsPlus), hv);
-        if fps_edit.is_some() {
-            g.text(&format!("{} to {}", config::FPS_MIN, config::FPS_MAX), rx + 16.0, y + 30.0, 120.0, 14.0, 10.0, p.text3, 0);
-        }
-        g.line(rx + 14.0, y + 48.0, right, y + 48.0, p.divider, 1.0);
-
-        // resolution
-        let y = py + 160.0;
-        g.text("Resolution", rx + 16.0, y, 100.0, 48.0, 13.0, p.text, 0);
-        let labels: Vec<(String, Hit)> = config::RES_STEPS.iter().map(|r| (if *r == 0 { "Native".to_string() } else { format!("{r}p") }, Hit::Res(*r))).collect();
-        let refs: Vec<(&str, Hit)> = labels.iter().map(|(l, h)| (l.as_str(), *h)).collect();
-        let sel = config::RES_STEPS.iter().position(|r| *r == cfg.res).unwrap_or(usize::MAX);
-        let sw = 226.0;
-        segmented(g, items, right - sw, y + 11.0, sw, 26.0, &refs, sel, hv);
-        g.line(rx + 14.0, y + 48.0, right, y + 48.0, p.divider, 1.0);
-
-        // video folder
-        let y = py + 208.0;
-        g.text("Save videos to", rx + 16.0, y + 8.0, 180.0, 18.0, 13.0, p.text, 0);
-        g.text(&cfg.video_folder, rx + 16.0, y + 30.0, rwid - 32.0 - 130.0, 18.0, 11.5, p.text2, PATH_TRIM);
-        let b1 = [right - 122.0, y + 14.0, 66.0, 28.0];
-        let b2 = [right - 50.0, y + 14.0, 50.0, 28.0];
+        // ---- video folder
+        g.text("Save videos to", rx + 16.0, y + 7.0, 180.0, 18.0, 13.0, p.text, 0);
+        g.text(&cfg.video_folder, rx + 16.0, y + 27.0, rwid - 32.0 - 130.0, 18.0, 11.5, p.text2, PATH_TRIM);
+        let b1 = [right - 122.0, y + 13.0, 66.0, 28.0];
+        let b2 = [right - 50.0, y + 13.0, 50.0, 28.0];
         pill(g, b1[0], b1[1], b1[2], b1[3], "Change", false, hv == Some(Hit::VideoFolder));
         pill(g, b2[0], b2[1], b2[2], b2[3], "Open", false, hv == Some(Hit::OpenVideoFolder));
         items.push((Hit::VideoFolder, b1));
         items.push((Hit::OpenVideoFolder, b2));
-        g.line(rx + 14.0, y + 60.0, right, y + 60.0, p.divider, 1.0);
-
-        // info
-        let y = py + 280.0;
-        let rec = cfg.binds[4].iter().find(|b| b.is_set()).map(|b| b.name()).unwrap_or_else(|| "tray menu".into());
-        let clip = cfg.binds[5].iter().find(|b| b.is_set()).map(|b| b.name()).unwrap_or_else(|| "tray menu".into());
-        g.text(&format!("Record: {rec}   ·   Save clip: {clip}"), rx + 16.0, y, rwid - 32.0, 18.0, 11.5, p.text, SEMI);
-        g.text(
-            "Uses your graphics card's video encoder. HDR screens are converted so videos look like what you see. While Replay clips is off, nothing runs in the background.",
-            rx + 16.0,
-            y + 22.0,
-            rwid - 32.0,
-            50.0,
-            10.5,
-            p.text3,
-            WRAP,
-        );
-        if cfg.replay {
-            let r = crate::media::primary_rect();
-            let (w, h) = crate::media::scaled_size((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32, cfg.res);
-            let mb = crate::media::bitrate(w, h, cfg.fps) as u64 * (cfg.replay_secs as u64 + 8) / 8 / 1_000_000;
-            g.text(&format!("Buffer: about {mb} MB of temporary disk space, no extra memory."), rx + 16.0, y + 74.0, rwid - 32.0, 18.0, 10.5, p.text2, 0);
-        }
     }
 
     fn paint_theme(&self, g: &Gfx, items: &mut Vec<(Hit, [f32; 4])>, rx: f32, py: f32, rwid: f32) {
@@ -829,10 +866,10 @@ impl Settings {
                     set_clip(v.clamp(config::CLIP_MIN, config::CLIP_MAX));
                 }
             }
-            Field::Fps => {
+            Field::RecFps | Field::ReplayFps => {
                 let t = e.text.trim().to_ascii_lowercase();
                 if let Ok(v) = t.trim_end_matches("fps").trim().parse::<f32>() {
-                    set_fps((v.round() as u32).clamp(config::FPS_MIN, config::FPS_MAX));
+                    set_fps(e.field == Field::ReplayFps, (v.round() as u32).clamp(config::FPS_MIN, config::FPS_MAX));
                 }
             }
         }
@@ -857,7 +894,7 @@ impl Settings {
                 let Some(c) = char::from_u32(c) else { return };
                 let ok = match e.field {
                     Field::Clip => c.is_ascii_digit() || matches!(c, ':' | '.' | ' ' | 'm' | 'M' | 's' | 'S' | 'i' | 'n' | 'e' | 'c'),
-                    Field::Fps => c.is_ascii_digit() || c == '.',
+                    Field::RecFps | Field::ReplayFps => c.is_ascii_digit() || c == '.',
                 };
                 if !ok {
                     return;
@@ -879,7 +916,10 @@ impl Settings {
         let was = self.recording;
         self.stop_recording();
         let editing = self.edit.as_ref().map(|e| e.field);
-        let own = matches!((editing, hit), (Some(Field::Clip), Hit::ClipEdit) | (Some(Field::Fps), Hit::FpsEdit));
+        let own = matches!(
+            (editing, hit),
+            (Some(Field::Clip), Hit::ClipEdit) | (Some(Field::RecFps), Hit::RecFpsEdit) | (Some(Field::ReplayFps), Hit::ReplayFpsEdit)
+        );
         if !own {
             self.commit_edit();
         }
@@ -956,18 +996,24 @@ impl Settings {
                 app::refresh_tray();
             }
             Hit::ClipMinus | Hit::ClipPlus => set_clip(config::step(&config::CLIP_STEPS, a.cfg.replay_secs, hit == Hit::ClipPlus)),
-            Hit::FpsMinus | Hit::FpsPlus => set_fps(config::step(&config::FPS_STEPS, a.cfg.fps, hit == Hit::FpsPlus)),
-            Hit::ClipEdit | Hit::FpsEdit => {
+            Hit::RecFpsMinus | Hit::RecFpsPlus => set_fps(false, config::step(&config::FPS_STEPS, a.cfg.rec_fps, hit == Hit::RecFpsPlus)),
+            Hit::ReplayFpsMinus | Hit::ReplayFpsPlus => set_fps(true, config::step(&config::FPS_STEPS, a.cfg.replay_fps, hit == Hit::ReplayFpsPlus)),
+            Hit::ClipEdit | Hit::RecFpsEdit | Hit::ReplayFpsEdit => {
                 if !own {
-                    let (field, text) = if hit == Hit::ClipEdit { (Field::Clip, a.cfg.replay_secs.to_string()) } else { (Field::Fps, a.cfg.fps.to_string()) };
+                    let (field, text) = match hit {
+                        Hit::ClipEdit => (Field::Clip, a.cfg.replay_secs.to_string()),
+                        Hit::RecFpsEdit => (Field::RecFps, a.cfg.rec_fps.to_string()),
+                        _ => (Field::ReplayFps, a.cfg.replay_fps.to_string()),
+                    };
                     self.edit = Some(Edit { field, text, fresh: true });
                 }
             }
-            Hit::Res(r) => {
-                if a.cfg.res != r {
-                    a.cfg.res = r;
+            // applies to the next recording
+            Hit::RecRes(r) => a.cfg.rec_res = r,
+            Hit::ReplayRes(r) => {
+                if a.cfg.replay_res != r {
+                    a.cfg.replay_res = r;
                     if a.cfg.replay {
-                        crate::media::stop_replay();
                         app::replay_apply();
                     }
                 }
@@ -1010,12 +1056,15 @@ unsafe fn set_clip(v: u32) {
     }
 }
 
-unsafe fn set_fps(f: u32) {
+/// Recording frame rate applies to the next recording; the replay frame rate
+/// retunes the running buffer.
+unsafe fn set_fps(replay: bool, f: u32) {
     let a = app();
-    if a.cfg.fps != f {
-        a.cfg.fps = f;
+    if !replay {
+        a.cfg.rec_fps = f;
+    } else if a.cfg.replay_fps != f {
+        a.cfg.replay_fps = f;
         if a.cfg.replay {
-            crate::media::stop_replay();
             app::replay_apply();
         }
     }

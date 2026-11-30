@@ -553,6 +553,10 @@ float4 psUV(float4 p : SV_Position) : SV_Target {
     float y = dot(c, float3(0.2126, 0.7152, 0.0722));
     return float4((c.b - y) / 1.8556 * (224.0 / 255.0) + 128.0 / 255.0, (c.r - y) / 1.5748 * (224.0 / 255.0) + 128.0 / 255.0, 0, 1);
 }
+// straight copy (encoders that take RGB)
+float4 psCopy(float4 p : SV_Position) : SV_Target {
+    return float4(src.Load(int3(int2(p.xy), 0)).rgb, 1);
+}
 "#;
 
 pub const WM_MEDIA: u32 = 0x8000 + 7;
@@ -593,6 +597,7 @@ struct Gpu {
     ps: ID3D11PixelShader,
     ps_y: ID3D11PixelShader,
     ps_uv: ID3D11PixelShader,
+    ps_copy: ID3D11PixelShader,
     cb: ID3D11Buffer,
     mgr: IMFDXGIDeviceManager,
 }
@@ -614,11 +619,13 @@ impl Gpu {
         let psb = compile(s!("ps"), s!("ps_4_0"))?;
         let pyb = compile(s!("psY"), s!("ps_4_0"))?;
         let puvb = compile(s!("psUV"), s!("ps_4_0"))?;
-        let (mut vs, mut ps, mut cb, mut ps_y, mut ps_uv) = (None, None, None, None, None);
+        let pcb = compile(s!("psCopy"), s!("ps_4_0"))?;
+        let (mut vs, mut ps, mut cb, mut ps_y, mut ps_uv, mut ps_copy) = (None, None, None, None, None, None);
         dev.CreateVertexShader(&vsb, None, Some(&mut vs))?;
         dev.CreatePixelShader(&psb, None, Some(&mut ps))?;
         dev.CreatePixelShader(&pyb, None, Some(&mut ps_y))?;
         dev.CreatePixelShader(&puvb, None, Some(&mut ps_uv))?;
+        dev.CreatePixelShader(&pcb, None, Some(&mut ps_copy))?;
         let bd = D3D11_BUFFER_DESC { ByteWidth: 32, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
         dev.CreateBuffer(&bd, None, Some(&mut cb))?;
         let mut token = 0u32;
@@ -626,7 +633,7 @@ impl Gpu {
         MFCreateDXGIDeviceManager(&mut token, &mut mgr)?;
         let mgr = mgr.unwrap();
         mgr.ResetDevice(&dev, token)?;
-        Ok(Gpu { dev, ctx, vs: vs.unwrap(), ps: ps.unwrap(), ps_y: ps_y.unwrap(), ps_uv: ps_uv.unwrap(), cb: cb.unwrap(), mgr })
+        Ok(Gpu { dev, ctx, vs: vs.unwrap(), ps: ps.unwrap(), ps_y: ps_y.unwrap(), ps_uv: ps_uv.unwrap(), ps_copy: ps_copy.unwrap(), cb: cb.unwrap(), mgr })
     }
 }
 
@@ -661,35 +668,96 @@ unsafe fn make_writer(path: &Path, w: u32, h: u32, fps: u32, mgr: &IMFDXGIDevice
     Ok(wr)
 }
 
-unsafe fn write_frame(wr: &IMFSinkWriter, tex: &ID3D11Texture2D, t: i64, dur: i64) -> windows::core::Result<()> {
-    let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, false)?;
-    if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
-        if let Ok(l) = b2.GetContiguousLength() {
-            buf.SetCurrentLength(l)?;
-        }
-    }
-    let s = MFCreateSample()?;
-    s.AddBuffer(&buf)?;
+unsafe fn write_sample(wr: &IMFSinkWriter, s: &IMFSample, t: i64, dur: i64) -> windows::core::Result<()> {
     s.SetSampleTime(t)?;
     s.SetSampleDuration(dur)?;
-    wr.WriteSample(0, &s)
+    wr.WriteSample(0, s)
+}
+
+/// 100-ns timestamp of frame slot `tick` at `fps`. Computed from the slot number
+/// each time (not by adding a rounded period), so long videos never drift.
+fn ts(tick: u64, fps: u32) -> i64 {
+    (tick as u128 * 10_000_000 / fps.max(1) as u128) as i64
 }
 
 static FINALIZING: AtomicUsize = AtomicUsize::new(0);
 
-fn finalize_async(wr: IMFSinkWriter) -> JoinHandle<bool> {
+/// Outcome of an MP4 file being finished on another thread.
+#[derive(Clone)]
+struct Fin(Arc<(Mutex<Option<bool>>, std::sync::Condvar)>);
+
+impl Fin {
+    fn new() -> Fin {
+        Fin(Arc::new((Mutex::new(None), std::sync::Condvar::new())))
+    }
+    fn set(&self, ok: bool) {
+        *self.0.0.lock().unwrap() = Some(ok);
+        self.0.1.notify_all();
+    }
+    fn done(&self) -> bool {
+        self.0.0.lock().unwrap().is_some()
+    }
+    /// Waits (up to a minute) for the file to be finished; true if it worked.
+    fn wait(&self) -> bool {
+        let g = self.0.0.lock().unwrap();
+        let (g, _) = self.0.1.wait_timeout_while(g, Duration::from_secs(60), |v| v.is_none()).unwrap();
+        g.unwrap_or(false)
+    }
+}
+
+fn spawn_finalize(wr: IMFSinkWriter, fin: Fin) {
     let b = SendBox(wr);
-    FINALIZING.fetch_add(1, SeqCst);
     std::thread::spawn(move || {
         let b = b;
         let ok = unsafe { b.0.Finalize().is_ok() };
         FINALIZING.fetch_sub(1, SeqCst);
-        ok
-    })
+        fin.set(ok);
+    });
 }
 
-/// On quit: let engines stop and in-flight MP4 files finish writing (max ~6 s).
+/// Work for an output's writer thread. Encoding happens there, never on the
+/// capture thread, so a busy or just-started encoder can't hold up capture
+/// (and through it every other recording on the same screen).
+enum WMsg {
+    Write(SendBox<(IMFSinkWriter, IMFSample)>, i64, i64),
+    /// finish this writer once everything queued before it has been written
+    Finalize(SendBox<IMFSinkWriter>, Fin),
+}
+
+fn writer_thread() -> Sender<WMsg> {
+    let (tx, rx) = channel::<WMsg>();
+    std::thread::spawn(move || {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        for m in rx {
+            match m {
+                WMsg::Write(SendBox((wr, s)), t, d) => {
+                    if unsafe { write_sample(&wr, &s, t, d) }.is_err() {
+                        ST_ERR.fetch_add(1, SeqCst);
+                    }
+                }
+                // (on its own thread: draining the encoder takes a while, and the
+                // next segment's frames are already queued behind it)
+                WMsg::Finalize(SendBox(wr), fin) => spawn_finalize(wr, fin),
+            }
+        }
+    });
+    tx
+}
+
+/// Finishes `wr` after the frames already queued for it.
+fn finish(wq: &Sender<WMsg>, wr: IMFSinkWriter) -> Fin {
+    let fin = Fin::new();
+    FINALIZING.fetch_add(1, SeqCst);
+    if let Err(std::sync::mpsc::SendError(WMsg::Finalize(SendBox(wr), f))) = wq.send(WMsg::Finalize(SendBox(wr), fin.clone())) {
+        spawn_finalize(wr, f);
+    }
+    fin
+}
+
+/// On quit: stop every recording and replay buffer, and let in-flight MP4 files
+/// finish writing (max ~6 s).
 pub fn shutdown() {
+    send_existing(|| Cmd::StopAll);
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(6) {
         let engines_busy = ENGINES.lock().map(|g| g.iter().any(|e| !e.join.is_finished())).unwrap_or(false);
@@ -701,67 +769,154 @@ pub fn shutdown() {
     let _ = std::fs::remove_dir_all(std::env::temp_dir().join("Aperture").join("replay"));
 }
 
-/// Replay segment length; clips are cut at segment/keyframe boundaries.
-fn seg_secs() -> u64 {
-    4
+// ---- counters for the self-test
+static ST_FRAMES: AtomicUsize = AtomicUsize::new(0);
+static ST_BUSY: AtomicUsize = AtomicUsize::new(0);
+static ST_LATE: AtomicUsize = AtomicUsize::new(0);
+static ST_SLOW: AtomicUsize = AtomicUsize::new(0);
+static ST_ERR: AtomicUsize = AtomicUsize::new(0);
+
+pub fn stats() -> String {
+    format!(
+        "frames queued {}, skipped (encoder busy) {}, slots skipped (capture late) {}, write errors {}, slowest capture step {:.1} ms",
+        ST_FRAMES.load(SeqCst),
+        ST_BUSY.load(SeqCst),
+        ST_LATE.load(SeqCst),
+        ST_ERR.load(SeqCst),
+        ST_SLOW.load(SeqCst) as f64 / 1000.0
+    )
 }
+
+/// Replay segment length; clips are cut at segment/keyframe boundaries.
+const SEG_SECS: u64 = 4;
 
 struct Seg {
     path: PathBuf,
+    /// first frame slot of the segment (in the replay's own fps)
     start: u64,
     frames: u64,
-    fin: Option<JoinHandle<bool>>,
+    fin: Option<Fin>,
 }
 
 struct Replay {
     secs: u32,
+    res: u32,
+    /// this buffer's own folder (a retuned buffer gets a new one, so cleaning up
+    /// the old buffer never touches the new one's files)
     dir: PathBuf,
     seq: u64,
     cur: Option<(IMFSinkWriter, Seg)>,
-    next: Option<Receiver<SendBox<windows::core::Result<IMFSinkWriter>>>>,
+    /// the next segment's writer, opened ahead of time on another thread
+    next: Option<WriterRx>,
     done: VecDeque<Seg>,
     busy: Arc<AtomicUsize>,
     nv12: bool,
+    /// the owning output's writer thread
+    wq: Sender<WMsg>,
 }
 
+type WriterRx = Receiver<SendBox<windows::core::Result<IMFSinkWriter>>>;
+
 enum Kind {
-    Record { id: u64, path: PathBuf, wr: IMFSinkWriter, frames: u64 },
+    /// waiting for its encoder, which starts on another thread so capture (and
+    /// any recording or replay already running) never pauses for it
+    Opening {
+        rx: WriterRx,
+        then: Box<dyn FnOnce(IMFSinkWriter, Sender<WMsg>) -> Kind>,
+        reply: Sender<Result<(), String>>,
+        replay: bool,
+        /// the file being created, and for a replay buffer its folder (cleaned up if abandoned)
+        path: PathBuf,
+        dir: Option<PathBuf>,
+    },
+    Record { id: u64, path: PathBuf, wr: IMFSinkWriter },
     Replay(Replay),
+}
+
+impl Kind {
+    fn is_replay(&self) -> bool {
+        matches!(self, Kind::Replay(_) | Kind::Opening { replay: true, .. })
+    }
+}
+
+/// Opens an encoder + MP4 writer on another thread.
+unsafe fn open_async(path: &Path, w: u32, h: u32, fps: u32, g: &Gpu, nv12: bool) -> WriterRx {
+    let path = path.to_path_buf();
+    let mgr = SendBox(g.mgr.clone());
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let mgr = mgr;
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let r = unsafe { make_writer(&path, w, h, fps, &mgr.0, nv12) };
+        let _ = tx.send(SendBox(r));
+    });
+    rx
+}
+
+type Views = (ID3D11RenderTargetView, Option<ID3D11RenderTargetView>);
+type Pool = Vec<(ID3D11Texture2D, ID3D11RenderTargetView, Option<ID3D11RenderTargetView>)>;
+
+/// Where encoder input frames come from.
+enum Surfaces {
+    /// Media Foundation's sample allocator: a surface is handed out again only
+    /// once the encoder has let go of it, so a frame still waiting in the
+    /// encoder's queue is never painted over (that showed up as frames jumping
+    /// back and forth).
+    Alloc { alloc: IMFVideoSampleAllocatorEx, views: Vec<((usize, u32), Views)> },
+    /// fallback when the allocator isn't available: a fixed ring of textures
+    Ring { pool: Pool, i: usize },
 }
 
 struct Consumer {
     kind: Kind,
+    /// this output's own frame rate and clock: a recording and the replay buffer
+    /// can run at different rates on the same capture
+    fps: u32,
+    t0: Instant,
+    /// next frame slot; slot n is due at t0 + n / fps
+    tick: u64,
+    /// slot of the last encoded frame (unchanged screens are skipped: variable frame rate)
+    last: Option<u64>,
+    /// desktop update counter when the last frame was encoded
+    seen: u64,
     off: (f32, f32),
     origin: (i32, i32), // screen coords of top-left
     /// source pixels per output pixel (1.0 = native resolution)
     k: (f32, f32),
     w: u32,
     h: u32,
-    /// encoder input textures: (texture, BGRA or luma RTV, chroma RTV when NV12)
-    pool: Vec<(ID3D11Texture2D, ID3D11RenderTargetView, Option<ID3D11RenderTargetView>)>,
-    /// NV12 mode: frames are composed here first (cursor drawn via GDI), then converted
-    stage: Option<(ID3D11Texture2D, ID3D11RenderTargetView, ID3D11ShaderResourceView)>,
-    pi: usize,
-    /// tick of the last encoded frame (unchanged screens are skipped: variable frame rate)
-    last: Option<u64>,
-    start: u64,
+    nv12: bool,
+    surf: Surfaces,
+    /// frames are composed here first (cursor drawn via GDI), then converted
+    stage: (ID3D11Texture2D, ID3D11RenderTargetView, ID3D11ShaderResourceView),
+    /// this output's writer thread
+    wq: Sender<WMsg>,
+}
+
+impl Consumer {
+    fn due(&self) -> Instant {
+        self.t0 + Duration::from_nanos((self.tick as u128 * 1_000_000_000 / self.fps.max(1) as u128) as u64)
+    }
 }
 
 enum Cmd {
-    Record { id: u64, rect: RECT, path: PathBuf, res: u32, reply: Sender<Result<(), String>> },
+    Record { id: u64, rect: RECT, path: PathBuf, fps: u32, res: u32, reply: Sender<Result<(), String>> },
     Stop { id: u64 },
-    Replay { secs: u32, res: u32, dir: PathBuf, reply: Sender<Result<(), String>> },
+    Replay { secs: u32, fps: u32, res: u32, dir: PathBuf, reply: Sender<Result<(), String>> },
     StopReplay,
     SaveClip { path: PathBuf },
+    StopAll,
 }
 
 struct EngineHandle {
     tx: Sender<Cmd>,
     rect: RECT,
-    fps: u32,
+    id: u64,
     join: JoinHandle<()>,
 }
 
+/// One capture engine per monitor; every recording and the replay buffer on that
+/// monitor share its screen capture.
 static ENGINES: Mutex<Vec<EngineHandle>> = Mutex::new(Vec::new());
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 
@@ -773,19 +928,9 @@ fn monitor_for(rect: &RECT) -> Option<RECT> {
         .map(|o| o.rect)
 }
 
-fn send(mon: RECT, fps: u32, mut cmd: Cmd) {
+fn send(mon: RECT, mut cmd: Cmd) {
     let mut g = ENGINES.lock().unwrap();
     g.retain(|e| !e.join.is_finished());
-    // an engine for that monitor with a different fps must finish first
-    if let Some(i) = g.iter().position(|e| e.rect == mon && e.fps != fps) {
-        let old = g.remove(i);
-        drop(g);
-        let t = Instant::now();
-        while !old.join.is_finished() && t.elapsed() < Duration::from_secs(3) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        g = ENGINES.lock().unwrap();
-    }
     if let Some(e) = g.iter().find(|e| e.rect == mon) {
         match e.tx.send(cmd) {
             Ok(()) => return,
@@ -795,15 +940,23 @@ fn send(mon: RECT, fps: u32, mut cmd: Cmd) {
     g.retain(|e| e.rect != mon);
     let (tx, rx) = channel();
     let _ = tx.send(cmd);
-    let join = std::thread::spawn(move || engine(mon, fps, rx));
-    g.push(EngineHandle { tx, rect: mon, fps, join });
+    let id = NEXT_ID.fetch_add(1, SeqCst) as u64;
+    let join = std::thread::spawn(move || engine(id, mon, rx));
+    g.push(EngineHandle { tx, rect: mon, id, join });
 }
 
-fn send_existing(pred: impl Fn(&EngineHandle) -> bool, cmd: impl Fn() -> Cmd) {
+fn send_existing(cmd: impl Fn() -> Cmd) {
     let g = ENGINES.lock().unwrap();
-    for e in g.iter().filter(|e| pred(e)) {
+    for e in g.iter() {
         let _ = e.tx.send(cmd());
     }
+}
+
+/// An engine about to exit takes itself off the list first (under the lock, so
+/// no command can slip in afterwards) and hands back whatever arrived meanwhile.
+fn retire(id: u64, rx: &Receiver<Cmd>) -> Vec<Cmd> {
+    ENGINES.lock().unwrap().retain(|e| e.id != id);
+    rx.try_iter().collect()
 }
 
 pub fn primary_rect() -> RECT {
@@ -818,35 +971,46 @@ pub fn start_record(rect: RECT, path: PathBuf, fps: u32, res: u32) -> Result<u64
     let mon = monitor_for(&rect).ok_or("No monitor found for that area")?;
     let id = NEXT_ID.fetch_add(1, SeqCst) as u64;
     let (rtx, rrx) = channel();
-    send(mon, fps, Cmd::Record { id, rect, path, res, reply: rtx });
+    send(mon, Cmd::Record { id, rect, path, fps: fps.clamp(1, 240), res, reply: rtx });
     rrx.recv_timeout(Duration::from_secs(10)).map_err(|_| "The video encoder didn't start".to_string())??;
     Ok(id)
 }
 
 pub fn stop_record(id: u64) {
-    send_existing(|_| true, || Cmd::Stop { id });
+    send_existing(|| Cmd::Stop { id });
+}
+
+/// Starts the replay buffer, or retunes the running one (a new frame rate or
+/// resolution swaps in a fresh buffer). Returns at once; the answer arrives on
+/// the receiver. Calls are applied in the order they are made.
+pub fn request_replay(secs: u32, fps: u32, res: u32, dir: PathBuf) -> Receiver<Result<(), String>> {
+    // leftovers from a previous run that didn't shut down cleanly
+    static CLEAN: std::sync::Once = std::sync::Once::new();
+    CLEAN.call_once(|| {
+        let _ = std::fs::remove_dir_all(&dir);
+    });
+    let (rtx, rrx) = channel();
+    send(primary_rect(), Cmd::Replay { secs, fps: fps.clamp(1, 240), res, dir, reply: rtx });
+    rrx
 }
 
 pub fn start_replay(secs: u32, fps: u32, res: u32, dir: PathBuf) -> Result<(), String> {
-    let mon = primary_rect();
-    let (rtx, rrx) = channel();
-    send(mon, fps, Cmd::Replay { secs, res, dir, reply: rtx });
-    rrx.recv_timeout(Duration::from_secs(10)).map_err(|_| "The video encoder didn't start".to_string())?
+    request_replay(secs, fps, res, dir).recv_timeout(Duration::from_secs(10)).map_err(|_| "The video encoder didn't start".to_string())?
 }
 
 pub fn stop_replay() {
-    send_existing(|_| true, || Cmd::StopReplay);
+    send_existing(|| Cmd::StopReplay);
 }
 
 pub fn save_clip(path: PathBuf) {
-    send_existing(|_| true, || Cmd::SaveClip { path: path.clone() });
+    send_existing(|| Cmd::SaveClip { path: path.clone() });
 }
 
 // ---- engine thread ----
 
 pub use crate::video::scaled_size;
 
-unsafe fn make_consumer(g: &Gpu, kind_fn: impl FnOnce(u32, u32, bool) -> Result<Kind, String>, out_rect: &RECT, rect: RECT, res: u32, tick: u64) -> Result<Consumer, String> {
+unsafe fn make_consumer(g: &Gpu, out_rect: &RECT, rect: RECT, res: u32, fps: u32, kind_fn: impl FnOnce(u32, u32, bool) -> Kind) -> Result<Consumer, String> {
     let ow = out_rect.right - out_rect.left;
     let oh = out_rect.bottom - out_rect.top;
     let mut l = (rect.left - out_rect.left).clamp(0, ow);
@@ -866,82 +1030,177 @@ unsafe fn make_consumer(g: &Gpu, kind_fn: impl FnOnce(u32, u32, bool) -> Result<
     let (sw, sh) = ((r - l) as u32, (b - t) as u32);
     let (w, h) = scaled_size(sw, sh, res);
     let k = (sw as f32 / w as f32, sh as f32 / h as f32);
-    let (pool, stage) = match nv12_targets(g, w, h) {
-        Some(x) => x,
-        None => (bgra_targets(g, w, h)?, None),
+    let stage = stage_target(g, w, h).map_err(|e| e.message())?;
+    let nv12 = nv12_ok(g, w, h);
+    let surf = match allocator(g, w, h, nv12) {
+        Some(s) => s,
+        None => Surfaces::Ring { pool: ring(g, w, h, nv12).map_err(|e| e.message())?, i: 0 },
     };
-    let kind = kind_fn(w, h, stage.is_some())?;
-    Ok(Consumer { kind, off: (l as f32, t as f32), origin: (out_rect.left + l, out_rect.top + t), k, w, h, pool, stage, pi: 0, start: tick, last: None })
+    let kind = kind_fn(w, h, nv12);
+    Ok(Consumer {
+        kind,
+        fps,
+        t0: Instant::now(),
+        tick: 0,
+        last: None,
+        seen: 0,
+        off: (l as f32, t as f32),
+        origin: (out_rect.left + l, out_rect.top + t),
+        k,
+        w,
+        h,
+        nv12,
+        surf,
+        stage,
+        wq: writer_thread(),
+    })
 }
 
-type Pool = Vec<(ID3D11Texture2D, ID3D11RenderTargetView, Option<ID3D11RenderTargetView>)>;
-
-unsafe fn nv12_targets(g: &Gpu, w: u32, h: u32) -> Option<(Pool, Option<(ID3D11Texture2D, ID3D11RenderTargetView, ID3D11ShaderResourceView)>)> {
-    let desc = D3D11_TEXTURE2D_DESC {
+fn tex_desc(w: u32, h: u32, format: DXGI_FORMAT, bind: u32, misc: u32) -> D3D11_TEXTURE2D_DESC {
+    D3D11_TEXTURE2D_DESC {
         Width: w,
         Height: h,
         MipLevels: 1,
         ArraySize: 1,
-        Format: DXGI_FORMAT_NV12,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
         Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        BindFlags: bind,
         CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let view = |f: DXGI_FORMAT| D3D11_RENDER_TARGET_VIEW_DESC {
-        Format: f,
-        ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 } },
-    };
-    let mut pool = Vec::new();
-    for _ in 0..4 {
-        let mut tex = None;
-        g.dev.CreateTexture2D(&desc, None, Some(&mut tex)).ok()?;
-        let tex = tex?;
-        let (mut y, mut uv) = (None, None);
-        g.dev.CreateRenderTargetView(&tex, Some(&view(DXGI_FORMAT_R8_UNORM)), Some(&mut y)).ok()?;
-        g.dev.CreateRenderTargetView(&tex, Some(&view(DXGI_FORMAT_R8G8_UNORM)), Some(&mut uv)).ok()?;
-        pool.push((tex, y?, uv));
+        MiscFlags: misc,
     }
-    let sd = D3D11_TEXTURE2D_DESC {
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-        MiscFlags: D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32,
-        ..desc
-    };
-    let mut st = None;
-    g.dev.CreateTexture2D(&sd, None, Some(&mut st)).ok()?;
-    let st = st?;
-    let (mut rtv, mut srv) = (None, None);
-    g.dev.CreateRenderTargetView(&st, None, Some(&mut rtv)).ok()?;
-    g.dev.CreateShaderResourceView(&st, None, Some(&mut srv)).ok()?;
-    Some((pool, Some((st, rtv?, srv?))))
 }
 
-unsafe fn bgra_targets(g: &Gpu, w: u32, h: u32) -> Result<Pool, String> {
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: w,
-        Height: h,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32,
+/// The BGRA canvas a frame is composed on (GDI-compatible for the mouse pointer).
+unsafe fn stage_target(g: &Gpu, w: u32, h: u32) -> windows::core::Result<(ID3D11Texture2D, ID3D11RenderTargetView, ID3D11ShaderResourceView)> {
+    let d = tex_desc(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32, D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32);
+    let mut st = None;
+    g.dev.CreateTexture2D(&d, None, Some(&mut st))?;
+    let st = st.unwrap();
+    let (mut rtv, mut srv) = (None, None);
+    g.dev.CreateRenderTargetView(&st, None, Some(&mut rtv))?;
+    g.dev.CreateShaderResourceView(&st, None, Some(&mut srv))?;
+    Ok((st, rtv.unwrap(), srv.unwrap()))
+}
+
+/// Render-target views for an encoder surface: luma + chroma planes for NV12,
+/// one view otherwise. `slice` is the array slice for texture arrays.
+unsafe fn views(g: &Gpu, tex: &ID3D11Texture2D, nv12: bool, slice: u32) -> Option<Views> {
+    let mut d = D3D11_TEXTURE2D_DESC::default();
+    tex.GetDesc(&mut d);
+    let desc = |f: DXGI_FORMAT| {
+        if d.ArraySize > 1 {
+            D3D11_RENDER_TARGET_VIEW_DESC {
+                Format: f,
+                ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 { Texture2DArray: D3D11_TEX2D_ARRAY_RTV { MipSlice: 0, FirstArraySlice: slice, ArraySize: 1 } },
+            }
+        } else {
+            D3D11_RENDER_TARGET_VIEW_DESC {
+                Format: f,
+                ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_RTV { MipSlice: 0 } },
+            }
+        }
     };
+    if nv12 {
+        let (mut y, mut uv) = (None, None);
+        g.dev.CreateRenderTargetView(tex, Some(&desc(DXGI_FORMAT_R8_UNORM)), Some(&mut y)).ok()?;
+        g.dev.CreateRenderTargetView(tex, Some(&desc(DXGI_FORMAT_R8G8_UNORM)), Some(&mut uv)).ok()?;
+        Some((y?, uv))
+    } else {
+        let mut v = None;
+        g.dev.CreateRenderTargetView(tex, Some(&desc(d.Format)), Some(&mut v)).ok()?;
+        Some((v?, None))
+    }
+}
+
+/// Can this GPU render straight into NV12 (the encoder's native format)?
+unsafe fn nv12_ok(g: &Gpu, w: u32, h: u32) -> bool {
+    let mut tex = None;
+    if g.dev.CreateTexture2D(&tex_desc(w, h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET.0 as u32, 0), None, Some(&mut tex)).is_err() {
+        return false;
+    }
+    tex.is_some_and(|t| views(g, &t, true, 0).is_some())
+}
+
+unsafe fn allocator(g: &Gpu, w: u32, h: u32, nv12: bool) -> Option<Surfaces> {
+    let mut p = std::ptr::null_mut();
+    MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut p).ok()?;
+    let alloc = IMFVideoSampleAllocatorEx::from_raw(p);
+    alloc.SetDirectXManager(&g.mgr).ok()?;
+    let mut attrs = None;
+    MFCreateAttributes(&mut attrs, 1).ok()?;
+    let attrs = attrs?;
+    attrs.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32).ok()?;
+    let mt = MFCreateMediaType().ok()?;
+    mt.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).ok()?;
+    mt.SetGUID(&MF_MT_SUBTYPE, if nv12 { &MFVideoFormat_NV12 } else { &MFVideoFormat_RGB32 }).ok()?;
+    mt.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32).ok()?;
+    mt.SetUINT64(&MF_MT_FRAME_SIZE, ((w as u64) << 32) | h as u64).ok()?;
+    // grows on demand while the encoder holds frames, up to the maximum
+    alloc.InitializeSampleAllocatorEx(4, 16, &attrs, &mt).ok()?;
+    let mut s = Surfaces::Alloc { alloc, views: Vec::new() };
+    // make sure its surfaces can actually be drawn into
+    surface(g, &mut s, nv12)?;
+    Some(s)
+}
+
+unsafe fn ring(g: &Gpu, w: u32, h: u32, nv12: bool) -> windows::core::Result<Pool> {
+    let fmt = if nv12 { DXGI_FORMAT_NV12 } else { DXGI_FORMAT_B8G8R8A8_UNORM };
     let mut pool = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..8 {
         let mut tex = None;
-        g.dev.CreateTexture2D(&desc, None, Some(&mut tex)).map_err(|e| e.message())?;
+        g.dev.CreateTexture2D(&tex_desc(w, h, fmt, D3D11_BIND_RENDER_TARGET.0 as u32, 0), None, Some(&mut tex))?;
         let tex = tex.unwrap();
-        let mut rtv = None;
-        g.dev.CreateRenderTargetView(&tex, None, Some(&mut rtv)).map_err(|e| e.message())?;
-        pool.push((tex, rtv.unwrap(), None));
+        let (a, b) = views(g, &tex, nv12, 0).ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
+        pool.push((tex, a, b));
     }
     Ok(pool)
+}
+
+/// A free encoder surface, wrapped in a sample. None while every surface is
+/// still queued in the encoder (that frame is skipped rather than stalling capture).
+unsafe fn surface(g: &Gpu, s: &mut Surfaces, nv12: bool) -> Option<(IMFSample, Views)> {
+    match s {
+        Surfaces::Alloc { alloc, views: cache } => {
+            let sample = alloc.AllocateSample().ok()?;
+            let buf = sample.GetBufferByIndex(0).ok()?;
+            let db: IMFDXGIBuffer = buf.cast().ok()?;
+            let mut p = std::ptr::null_mut();
+            db.GetResource(&ID3D11Texture2D::IID, &mut p).ok()?;
+            let tex = ID3D11Texture2D::from_raw(p);
+            let slice = db.GetSubresourceIndex().unwrap_or(0);
+            let key = (tex.as_raw() as usize, slice);
+            let v = match cache.iter().find(|c| c.0 == key) {
+                Some(c) => c.1.clone(),
+                None => {
+                    let v = views(g, &tex, nv12, slice)?;
+                    cache.push((key, v.clone()));
+                    v
+                }
+            };
+            if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
+                if let Ok(l) = b2.GetContiguousLength() {
+                    let _ = buf.SetCurrentLength(l);
+                }
+            }
+            Some((sample, v))
+        }
+        Surfaces::Ring { pool, i } => {
+            let (tex, a, b) = pool[*i].clone();
+            *i = (*i + 1) % pool.len();
+            let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &tex, 0, false).ok()?;
+            if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
+                if let Ok(l) = b2.GetContiguousLength() {
+                    let _ = buf.SetCurrentLength(l);
+                }
+            }
+            let sample = MFCreateSample().ok()?;
+            sample.AddBuffer(&buf).ok()?;
+            Some((sample, (a, b)))
+        }
+    }
 }
 
 struct CursorCache {
@@ -950,18 +1209,19 @@ struct CursorCache {
     size: (i32, i32),
 }
 
-unsafe fn render(g: &Gpu, srv: &ID3D11ShaderResourceView, hdr: (bool, f32, f32), c: &mut Consumer, cur: &mut CursorCache) -> ID3D11Texture2D {
-    let (tex, out_rtv, uv_rtv) = c.pool[c.pi].clone();
-    c.pi = (c.pi + 1) % c.pool.len();
-    // in NV12 mode compose into the BGRA stage texture first
-    let (canvas, rtv) = match &c.stage {
-        Some((st, srtv, _)) => (st.clone(), srtv.clone()),
-        None => (tex.clone(), out_rtv.clone()),
-    };
+unsafe fn viewport(w: u32, h: u32) -> D3D11_VIEWPORT {
+    D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 }
+}
+
+/// Draws the current desktop (scaled, HDR tone-mapped, with the mouse pointer)
+/// into a free encoder surface. None when the encoder has no free surface.
+unsafe fn render(g: &Gpu, srv: &ID3D11ShaderResourceView, hdr: (bool, f32, f32), c: &mut Consumer, cur: &mut CursorCache) -> Option<IMFSample> {
+    let (sample, (out_rtv, uv_rtv)) = surface(g, &mut c.surf, c.nv12)?;
+    let (canvas, rtv, ssrv) = c.stage.clone();
     let cb: [f32; 8] = [c.off.0, c.off.1, if hdr.0 { 1.0 } else { 0.0 }, hdr.1, hdr.2, c.k.0, c.k.1, 0.0];
     g.ctx.UpdateSubresource(&g.cb, 0, None, cb.as_ptr() as *const _, 0, 0);
     g.ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
-    g.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: c.w as f32, Height: c.h as f32, MinDepth: 0.0, MaxDepth: 1.0 }]));
+    g.ctx.RSSetViewports(Some(&[viewport(c.w, c.h)]));
     g.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     g.ctx.IASetInputLayout(None);
     g.ctx.VSSetShader(&g.vs, None);
@@ -1008,48 +1268,44 @@ unsafe fn render(g: &Gpu, srv: &ID3D11ShaderResourceView, hdr: (bool, f32, f32),
             }
         }
     }
-    if let (Some((_, _, ssrv)), Some(uv)) = (&c.stage, uv_rtv) {
-        g.ctx.PSSetShaderResources(0, Some(&[Some(ssrv.clone())]));
-        g.ctx.OMSetRenderTargets(Some(&[Some(out_rtv)]), None);
-        g.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: c.w as f32, Height: c.h as f32, MinDepth: 0.0, MaxDepth: 1.0 }]));
-        g.ctx.PSSetShader(&g.ps_y, None);
-        g.ctx.Draw(3, 0);
-        g.ctx.OMSetRenderTargets(Some(&[Some(uv)]), None);
-        g.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: (c.w / 2) as f32, Height: (c.h / 2) as f32, MinDepth: 0.0, MaxDepth: 1.0 }]));
-        g.ctx.PSSetShader(&g.ps_uv, None);
-        g.ctx.Draw(3, 0);
-        g.ctx.OMSetRenderTargets(None, None);
-        g.ctx.PSSetShaderResources(0, Some(&[None]));
+    // canvas -> encoder surface (RGB -> NV12 on the GPU when supported)
+    g.ctx.PSSetShaderResources(0, Some(&[Some(ssrv)]));
+    g.ctx.OMSetRenderTargets(Some(&[Some(out_rtv)]), None);
+    g.ctx.RSSetViewports(Some(&[viewport(c.w, c.h)]));
+    match uv_rtv {
+        Some(uv) => {
+            g.ctx.PSSetShader(&g.ps_y, None);
+            g.ctx.Draw(3, 0);
+            g.ctx.OMSetRenderTargets(Some(&[Some(uv)]), None);
+            g.ctx.RSSetViewports(Some(&[viewport(c.w / 2, c.h / 2)]));
+            g.ctx.PSSetShader(&g.ps_uv, None);
+            g.ctx.Draw(3, 0);
+        }
+        None => {
+            g.ctx.PSSetShader(&g.ps_copy, None);
+            g.ctx.Draw(3, 0);
+        }
     }
-    tex
+    g.ctx.OMSetRenderTargets(None, None);
+    g.ctx.PSSetShaderResources(0, Some(&[None]));
+    Some(sample)
 }
 
 fn seg_path(dir: &Path, seq: u64) -> PathBuf {
     dir.join(format!("seg_{seq:08}.mp4"))
 }
 
+/// Opens the next segment's writer on another thread (encoder start-up takes a
+/// while and must not hold up capture).
 unsafe fn prepare_next(rp: &mut Replay, g: &Gpu, w: u32, h: u32, fps: u32) {
-    if rp.next.is_some() {
-        return;
+    if rp.next.is_none() {
+        rp.next = Some(open_async(&seg_path(&rp.dir, rp.seq + 1), w, h, fps, g, rp.nv12));
     }
-    let nv12 = rp.nv12;
-    let path = seg_path(&rp.dir, rp.seq + 1);
-    let mgr = SendBox(g.mgr.clone());
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        let mgr = mgr;
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let r = unsafe { make_writer(&path, w, h, fps, &mgr.0, nv12) };
-        let _ = tx.send(SendBox(r));
-    });
-    rp.next = Some(rx);
 }
 
 /// Swap to the next segment writer. `force` waits for it if it isn't ready yet.
 unsafe fn rotate(rp: &mut Replay, g: &Gpu, w: u32, h: u32, fps: u32, next_tick: u64, force: bool) {
-    if rp.next.is_none() {
-        prepare_next(rp, g, w, h, fps);
-    }
+    prepare_next(rp, g, w, h, fps);
     let ready = match &rp.next {
         Some(rx) => {
             if force {
@@ -1066,399 +1322,483 @@ unsafe fn rotate(rp: &mut Replay, g: &Gpu, w: u32, h: u32, fps: u32, next_tick: 
     rp.seq += 1;
     let seg = Seg { path: seg_path(&rp.dir, rp.seq), start: next_tick, frames: 0, fin: None };
     if let Some((old, mut s)) = rp.cur.replace((wr, seg)) {
-        s.fin = Some(finalize_async(old));
+        s.fin = Some(finish(&rp.wq, old));
         rp.done.push_back(s);
     }
+    // keep a writer standing by, so the next swap (or a clip save) is instant
+    prepare_next(rp, g, w, h, fps);
     // drop segments that are older than the buffer needs
-    let keep_ticks = (rp.secs as u64 + seg_secs()) * fps as u64;
+    let keep_ticks = (rp.secs as u64 + SEG_SECS) * fps as u64;
+    let mut old = Vec::new();
     while let Some(f) = rp.done.front() {
-        if next_tick.saturating_sub(f.start + f.frames) > keep_ticks && rp.busy.load(SeqCst) == 0 {
-            let mut f = rp.done.pop_front().unwrap();
-            if let Some(j) = f.fin.take() {
-                let _ = j.join();
-            }
-            let _ = std::fs::remove_file(&f.path);
+        let finished = f.fin.as_ref().is_none_or(|f| f.done());
+        if next_tick.saturating_sub(f.start + f.frames) > keep_ticks && rp.busy.load(SeqCst) == 0 && finished {
+            old.push(rp.done.pop_front().unwrap().path);
         } else {
             break;
         }
     }
+    if !old.is_empty() {
+        // (deleting can block for a while, e.g. while antivirus looks at the file)
+        std::thread::spawn(move || {
+            for p in old {
+                let _ = std::fs::remove_file(p);
+            }
+        });
+    }
 }
 
-fn engine(mon: RECT, fps: u32, rx: Receiver<Cmd>) {
+/// Stops a replay buffer: its writers finish on other threads, then its folder goes.
+unsafe fn retire_replay(mut rp: Replay) {
+    let mut fins = Vec::new();
+    if let Some((wr, _)) = rp.cur.take() {
+        fins.push(finish(&rp.wq, wr));
+    }
+    // a writer still being opened: wait for it and close it too
+    let next = rp.next.take().map(SendBox);
+    for s in rp.done.iter_mut() {
+        if let Some(f) = s.fin.take() {
+            fins.push(f);
+        }
+    }
+    let dir = rp.dir.clone();
+    let busy = rp.busy.clone();
+    std::thread::spawn(move || {
+        let next = next;
+        if let Some(SendBox(rx)) = next {
+            if let Ok(SendBox(Ok(wr))) = rx.recv_timeout(Duration::from_secs(5)) {
+                let _ = unsafe { wr.Finalize() };
+            }
+        }
+        for f in fins {
+            f.wait();
+        }
+        let t = Instant::now();
+        while busy.load(SeqCst) > 0 && t.elapsed() < Duration::from_secs(120) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    });
+}
+
+/// Ends a consumer. A recording finishes writing on another thread, then the UI
+/// hears about it; a replay buffer is cleaned up; one still opening is abandoned.
+unsafe fn end(c: Consumer) {
+    let secs = c.tick as f64 / c.fps as f64;
+    match c.kind {
+        Kind::Record { path, wr, .. } => {
+            let fin = finish(&c.wq, wr);
+            std::thread::spawn(move || {
+                if fin.wait() {
+                    notify(MediaEvent::Saved { path, secs, clip: false });
+                } else {
+                    notify(MediaEvent::Error("The recording couldn't be finished".into()));
+                }
+            });
+        }
+        Kind::Replay(rp) => retire_replay(rp),
+        Kind::Opening { rx, reply, path, dir, replay, .. } => {
+            // a replay buffer replaced while starting isn't an error: the newer one takes over
+            let _ = reply.send(if replay { Ok(()) } else { Err("Stopped before it started".into()) });
+            let rx = SendBox(rx);
+            std::thread::spawn(move || {
+                let rx = rx;
+                if let Ok(SendBox(Ok(wr))) = rx.0.recv_timeout(Duration::from_secs(10)) {
+                    let _ = unsafe { wr.Finalize() };
+                }
+                let _ = match dir {
+                    Some(d) => std::fs::remove_dir_all(d),
+                    None => std::fs::remove_file(path),
+                };
+            });
+        }
+    }
+}
+
+fn hdr_of(o: &Out) -> (bool, f32, f32) {
+    (o.hdr, 80.0 / o.sdr_nits.max(1.0), o.max_nits / o.sdr_nits.max(1.0))
+}
+
+fn engine(id: u64, mon: RECT, rx: Receiver<Cmd>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let fail = |cmd: Cmd, msg: String| match cmd {
-            Cmd::Record { reply, .. } | Cmd::Replay { reply, .. } => {
-                let _ = reply.send(Err(msg));
+        // 1 ms timer resolution while capturing: frame waits would otherwise be
+        // rounded to the 15.6 ms system tick, which makes frame pacing uneven
+        windows::Win32::Media::timeBeginPeriod(1);
+        run_engine(id, mon, &rx);
+        windows::Win32::Media::timeEndPeriod(1);
+        // whatever arrived while shutting down goes to a fresh engine
+        for c in retire(id, &rx) {
+            match c {
+                Cmd::Record { .. } | Cmd::Replay { .. } => send(mon, c),
+                _ => {}
             }
-            _ => {}
-        };
-        let Some(out) = outputs().into_iter().find(|o| o.rect == mon) else {
-            while let Ok(c) = rx.try_recv() {
-                fail(c, "Monitor not found".into());
-            }
-            return;
-        };
-        if !mf_ready() {
-            while let Ok(c) = rx.try_recv() {
-                fail(c, "Media Foundation isn't available (Windows N edition?)".into());
-            }
-            return;
         }
-        let g = match Gpu::new(&out.adapter) {
-            Ok(g) => g,
-            Err(e) => {
-                while let Ok(c) = rx.try_recv() {
-                    fail(c, format!("GPU setup failed: {}", e.message()));
-                }
-                return;
-            }
-        };
-        let mut dup = match duplicate(&out.output, &g.dev) {
-            Ok(d) => Some(d),
-            Err(e) => {
-                while let Ok(c) = rx.try_recv() {
-                    fail(c, format!("Screen capture unavailable: {}", e.message()));
-                }
-                return;
-            }
-        };
-        let hdr = (out.hdr, 80.0 / out.sdr_nits.max(1.0), out.max_nits / out.sdr_nits.max(1.0));
-        let period = 10_000_000i64 / fps as i64;
-        let t0 = Instant::now();
-        let mut tick: u64 = 0;
-        let mut consumers: Vec<Consumer> = Vec::new();
-        let mut desk: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, DXGI_FORMAT)> = None;
-        let mut cur = CursorCache { h: 0, hot: (0, 0), size: (32, 32) };
-        let mut changed: u64 = 0;
-        let mut idle_since: Option<Instant> = None;
-        // Display changes (HDR on/off, resolution, monitors) make DXGI's view stale;
-        // a stale duplication can go silent, which used to freeze replay clips on an
-        // old picture. Watch for both.
-        let mut factory = CreateDXGIFactory1::<IDXGIFactory1>().ok();
-        let mut last_check = Instant::now();
-        let mut last_frame = Instant::now();
-        let mut out = out;
-        let mut hdr = hdr;
-        loop {
-            // ---- commands
-            while let Ok(c) = rx.try_recv() {
-                match c {
-                    Cmd::Record { id, rect, path, res, reply } => {
-                        let mgr = g.mgr.clone();
-                        let p2 = path.clone();
-                        let r = make_consumer(
-                            &g,
-                            |w, h, nv12| make_writer(&p2, w, h, fps, &mgr, nv12).map(|wr| Kind::Record { id, path: p2.clone(), wr, frames: 0 }).map_err(|e| e.message()),
-                            &out.rect,
-                            rect,
-                            res,
-                            tick,
-                        );
-                        match r {
-                            Ok(c) => {
-                                consumers.push(c);
-                                let _ = reply.send(Ok(()));
-                            }
-                            Err(e) => {
-                                let _ = reply.send(Err(e));
-                            }
-                        }
-                    }
-                    Cmd::Stop { id } => {
-                        if let Some(i) = consumers.iter().position(|c| matches!(&c.kind, Kind::Record { id: x, .. } if *x == id)) {
-                            let c = consumers.remove(i);
-                            let secs = tick.saturating_sub(c.start) as f64 / fps as f64;
-                            if let Kind::Record { path, wr, .. } = c.kind {
-                                let j = finalize_async(wr);
-                                std::thread::spawn(move || {
-                                    if j.join().unwrap_or(false) {
-                                        notify(MediaEvent::Saved { path, secs, clip: false });
-                                    } else {
-                                        notify(MediaEvent::Error("The recording couldn't be finished".into()));
-                                    }
-                                });
-                            }
-                        }
-                    }
-                    Cmd::Replay { secs, res, dir, reply } => {
-                        if let Some(c) = consumers.iter_mut().find(|c| matches!(c.kind, Kind::Replay(_))) {
-                            if let Kind::Replay(rp) = &mut c.kind {
-                                rp.secs = secs;
-                            }
-                            let _ = reply.send(Ok(()));
-                            continue;
-                        }
-                        let _ = std::fs::remove_dir_all(&dir);
-                        let _ = std::fs::create_dir_all(&dir);
-                        let mgr = g.mgr.clone();
-                        let d2 = dir.clone();
-                        let r = make_consumer(
-                            &g,
-                            |w, h, nv12| {
-                                let p = seg_path(&d2, 0);
-                                make_writer(&p, w, h, fps, &mgr, nv12)
-                                    .map(|wr| {
-                                        Kind::Replay(Replay {
-                                            secs,
-                                            dir: d2.clone(),
-                                            seq: 0,
-                                            cur: Some((wr, Seg { path: p, start: tick, frames: 0, fin: None })),
-                                            next: None,
-                                            done: VecDeque::new(),
-                                            busy: Arc::new(AtomicUsize::new(0)),
-                                            nv12,
-                                        })
-                                    })
-                                    .map_err(|e| e.message())
-                            },
-                            &out.rect,
-                            out.rect,
-                            res,
-                            tick,
-                        );
-                        match r {
-                            Ok(c) => {
-                                consumers.push(c);
-                                let _ = reply.send(Ok(()));
-                            }
-                            Err(e) => {
-                                let _ = reply.send(Err(e));
-                            }
-                        }
-                    }
-                    Cmd::StopReplay => {
-                        if let Some(i) = consumers.iter().position(|c| matches!(c.kind, Kind::Replay(_))) {
-                            if let Kind::Replay(mut rp) = consumers.remove(i).kind {
-                                rp.next = None;
-                                let mut joins = Vec::new();
-                                if let Some((wr, _)) = rp.cur.take() {
-                                    joins.push(finalize_async(wr));
-                                }
-                                for s in rp.done.iter_mut() {
-                                    if let Some(j) = s.fin.take() {
-                                        joins.push(j);
-                                    }
-                                }
-                                let dir = rp.dir.clone();
-                                let busy = rp.busy.clone();
-                                std::thread::spawn(move || {
-                                    for j in joins {
-                                        let _ = j.join();
-                                    }
-                                    let t = Instant::now();
-                                    while busy.load(SeqCst) > 0 && t.elapsed() < Duration::from_secs(120) {
-                                        std::thread::sleep(Duration::from_millis(100));
-                                    }
-                                    let _ = std::fs::remove_dir_all(dir);
-                                });
-                            }
-                        }
-                    }
-                    Cmd::SaveClip { path } => {
-                        let Some(c) = consumers.iter_mut().find(|c| matches!(c.kind, Kind::Replay(_))) else { continue };
-                        let (w, h) = (c.w, c.h);
-                        let Kind::Replay(rp) = &mut c.kind else { continue };
-                        rotate(rp, &g, w, h, fps, tick, true);
-                        let end = tick;
-                        let cutoff = end.saturating_sub(rp.secs as u64 * fps as u64);
-                        let mut segs = Vec::new();
-                        for s in rp.done.iter_mut() {
-                            if s.start + s.frames > cutoff && s.frames > 0 {
-                                segs.push((s.path.clone(), s.start, s.fin.take()));
-                            }
-                        }
-                        let busy = rp.busy.clone();
-                        busy.fetch_add(1, SeqCst);
-                        std::thread::spawn(move || {
-                            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                            let mut list = Vec::new();
-                            for (p, st, j) in segs {
-                                if let Some(j) = j {
-                                    let _ = j.join();
-                                }
-                                list.push((p, st));
-                            }
-                            let r = merge(&list, cutoff, fps, &path);
-                            busy.fetch_sub(1, SeqCst);
-                            match r {
-                                Ok(secs) => notify(MediaEvent::Saved { path, secs, clip: true }),
-                                Err(e) => notify(MediaEvent::Error(format!("Couldn't save the clip: {}", e.message()))),
-                            }
-                        });
-                    }
-                }
-            }
-            if consumers.is_empty() {
-                // linger briefly so back-to-back commands reuse the engine
-                let since = *idle_since.get_or_insert_with(Instant::now);
-                if since.elapsed() > Duration::from_millis(400) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-                continue;
-            }
-            idle_since = None;
+    }
+}
 
-            // ---- keep the capture healthy
-            if last_check.elapsed() > Duration::from_millis(500) {
-                last_check = Instant::now();
-                if factory.as_ref().is_some_and(|f| !f.IsCurrent().as_bool()) {
-                    // the display setup changed: find this monitor again and re-read its HDR values
-                    factory = CreateDXGIFactory1::<IDXGIFactory1>().ok();
-                    let (cx, cy) = ((out.rect.left + out.rect.right) / 2, (out.rect.top + out.rect.bottom) / 2);
-                    let fresh = outputs().into_iter().find(|o| o.rect == out.rect).or_else(|| {
-                        outputs().into_iter().find(|o| cx >= o.rect.left && cx < o.rect.right && cy >= o.rect.top && cy < o.rect.bottom)
+unsafe fn run_engine(id: u64, mon: RECT, rx: &Receiver<Cmd>) {
+    let fail_all = |msg: &str| {
+        for c in retire(id, rx) {
+            if let Cmd::Record { reply, .. } | Cmd::Replay { reply, .. } = c {
+                let _ = reply.send(Err(msg.to_string()));
+            }
+        }
+    };
+    let Some(out) = outputs().into_iter().find(|o| o.rect == mon) else {
+        return fail_all("Monitor not found");
+    };
+    if !mf_ready() {
+        return fail_all("Media Foundation isn't available (Windows N edition?)");
+    }
+    let g = match Gpu::new(&out.adapter) {
+        Ok(g) => g,
+        Err(e) => return fail_all(&format!("GPU setup failed: {}", e.message())),
+    };
+    let mut dup = match duplicate(&out.output, &g.dev) {
+        Ok(d) => Some(d),
+        Err(e) => return fail_all(&format!("Screen capture unavailable: {}", e.message())),
+    };
+    let mut out = out;
+    let mut hdr = hdr_of(&out);
+    let mut consumers: Vec<Consumer> = Vec::new();
+    let mut desk: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, DXGI_FORMAT)> = None;
+    let mut cur = CursorCache { h: 0, hot: (0, 0), size: (32, 32) };
+    // counts desktop updates (picture or pointer); a frame is encoded only when it moved on
+    let mut serial: u64 = 1;
+    let mut idle_since: Option<Instant> = None;
+    // Display changes (HDR on/off, resolution, monitors) make DXGI's view stale;
+    // a stale duplication can go silent, which used to freeze replay clips on an
+    // old picture. Watch for both.
+    let mut factory = CreateDXGIFactory1::<IDXGIFactory1>().ok();
+    let mut last_check = Instant::now();
+    let mut last_frame = Instant::now();
+    loop {
+        // ---- commands
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                Cmd::Record { id, rect, path, fps, res, reply } => {
+                    let mut reply = Some(reply);
+                    let r = make_consumer(&g, &out.rect, rect, res, fps, |w, h, nv12| Kind::Opening {
+                        rx: open_async(&path, w, h, fps, &g, nv12),
+                        then: Box::new({
+                            let path = path.clone();
+                            move |wr, _| Kind::Record { id, path, wr }
+                        }),
+                        reply: reply.take().unwrap(),
+                        replay: false,
+                        path: path.clone(),
+                        dir: None,
                     });
-                    if let Some(o) = fresh {
-                        hdr = (o.hdr, 80.0 / o.sdr_nits.max(1.0), o.max_nits / o.sdr_nits.max(1.0));
-                        out = o;
+                    match r {
+                        Ok(c) => consumers.push(c),
+                        Err(e) => {
+                            if let Some(rp) = reply {
+                                let _ = rp.send(Err(e));
+                            }
+                        }
                     }
-                    dup = None;
                 }
-                if dup.is_some() && last_frame.elapsed() > Duration::from_secs(2) {
-                    // no new picture for a while: reconnect. On a still screen this is
-                    // harmless (a new duplication hands over the current image at once);
-                    // on a duplication that silently died it brings frames back.
-                    dup = duplicate(&out.output, &g.dev).ok();
-                    last_frame = Instant::now();
+                Cmd::Stop { id } => {
+                    if let Some(i) = consumers.iter().position(|c| matches!(&c.kind, Kind::Record { id: x, .. } if *x == id)) {
+                        end(consumers.remove(i));
+                    }
+                }
+                Cmd::Replay { secs, fps, res, dir, reply } => {
+                    if let Some(i) = consumers.iter().position(|c| c.kind.is_replay()) {
+                        if consumers[i].fps == fps {
+                            if let Kind::Replay(rp) = &mut consumers[i].kind {
+                                if rp.res == res {
+                                    rp.secs = secs; // only the length changed: keep what's buffered
+                                    let _ = reply.send(Ok(()));
+                                    continue;
+                                }
+                            }
+                        }
+                        // new frame rate or resolution (or still starting): swap in a fresh buffer
+                        end(consumers.remove(i));
+                    }
+                    let sdir = dir.join(format!("b{}", NEXT_ID.fetch_add(1, SeqCst)));
+                    let _ = std::fs::create_dir_all(&sdir);
+                    let p = seg_path(&sdir, 0);
+                    let mut reply = Some(reply);
+                    let r = make_consumer(&g, &out.rect, out.rect, res, fps, |w, h, nv12| Kind::Opening {
+                        rx: open_async(&p, w, h, fps, &g, nv12),
+                        then: Box::new({
+                            let (p, sdir) = (p.clone(), sdir.clone());
+                            move |wr, wq| {
+                                Kind::Replay(Replay {
+                                    secs,
+                                    res,
+                                    dir: sdir,
+                                    seq: 0,
+                                    cur: Some((wr, Seg { path: p, start: 0, frames: 0, fin: None })),
+                                    next: None,
+                                    done: VecDeque::new(),
+                                    busy: Arc::new(AtomicUsize::new(0)),
+                                    nv12,
+                                    wq,
+                                })
+                            }
+                        }),
+                        reply: reply.take().unwrap(),
+                        replay: true,
+                        path: p.clone(),
+                        dir: Some(sdir.clone()),
+                    });
+                    match r {
+                        Ok(c) => consumers.push(c),
+                        Err(e) => {
+                            let _ = std::fs::remove_dir_all(&sdir);
+                            if let Some(rp) = reply {
+                                let _ = rp.send(Err(e));
+                            }
+                        }
+                    }
+                }
+                Cmd::StopReplay => {
+                    if let Some(i) = consumers.iter().position(|c| c.kind.is_replay()) {
+                        end(consumers.remove(i));
+                    }
+                }
+                Cmd::StopAll => {
+                    for c in consumers.drain(..) {
+                        end(c);
+                    }
+                }
+                Cmd::SaveClip { path } => {
+                    let Some(c) = consumers.iter_mut().find(|c| matches!(c.kind, Kind::Replay(_))) else {
+                        if consumers.iter().any(|c| c.kind.is_replay()) {
+                            notify(MediaEvent::Error("Replay clips are still starting, try again in a moment".into()));
+                        }
+                        continue;
+                    };
+                    let (w, h, fps, tick) = (c.w, c.h, c.fps, c.tick);
+                    let Kind::Replay(rp) = &mut c.kind else { continue };
+                    // close the segment being written so it can be read back
+                    rotate(rp, &g, w, h, fps, tick, true);
+                    let cutoff = tick.saturating_sub(rp.secs as u64 * fps as u64);
+                    let mut segs = Vec::new();
+                    for s in rp.done.iter_mut() {
+                        if s.start + s.frames > cutoff && s.frames > 0 {
+                            segs.push((s.path.clone(), s.start, s.fin.clone()));
+                        }
+                    }
+                    let busy = rp.busy.clone();
+                    busy.fetch_add(1, SeqCst);
+                    std::thread::spawn(move || {
+                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                        let mut list = Vec::new();
+                        for (p, st, fin) in segs {
+                            if let Some(f) = fin {
+                                f.wait();
+                            }
+                            list.push((p, st));
+                        }
+                        let r = merge(&list, cutoff, fps, &path);
+                        busy.fetch_sub(1, SeqCst);
+                        match r {
+                            Ok(secs) => notify(MediaEvent::Saved { path, secs, clip: true }),
+                            Err(e) => notify(MediaEvent::Error(format!("Couldn't save the clip: {}", e.message()))),
+                        }
+                    });
                 }
             }
-
-            // ---- grab desktop updates until the next frame is due
-            let due = t0 + Duration::from_nanos(tick * 1_000_000_000 / fps as u64);
-            let wait = due.saturating_duration_since(Instant::now()).as_millis() as u32;
-            let Some(d) = &dup else {
-                dup = duplicate(&out.output, &g.dev).ok();
-                if dup.is_none() {
-                    std::thread::sleep(Duration::from_millis(100));
-                    // still failing: the output object itself may be stale
-                    if let Some(o) = outputs().into_iter().find(|o| o.rect == out.rect) {
-                        hdr = (o.hdr, 80.0 / o.sdr_nits.max(1.0), o.max_nits / o.sdr_nits.max(1.0));
-                        out = o;
-                    }
-                }
-                last_frame = Instant::now();
+        }
+        // ---- encoders that finished starting up
+        let mut i = 0;
+        while i < consumers.len() {
+            let ready = match &consumers[i].kind {
+                Kind::Opening { rx, .. } => match rx.try_recv() {
+                    Ok(SendBox(r)) => Some(r),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    Err(_) => Some(Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))),
+                },
+                _ => None,
+            };
+            let Some(r) = ready else {
+                i += 1;
                 continue;
             };
-            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut res: Option<IDXGIResource> = None;
-            match d.AcquireNextFrame(wait, &mut info, &mut res) {
-                Ok(()) => {
-                    if let Some(Ok(t)) = res.map(|r| r.cast::<ID3D11Texture2D>()) {
-                        let mut td = D3D11_TEXTURE2D_DESC::default();
-                        t.GetDesc(&mut td);
-                        let need_new = match &desk {
-                            Some((dt, _, f)) => {
-                                let mut dd = D3D11_TEXTURE2D_DESC::default();
-                                dt.GetDesc(&mut dd);
-                                *f != td.Format || dd.Width != td.Width || dd.Height != td.Height
-                            }
-                            None => true,
-                        };
-                        if need_new {
-                            let nd = D3D11_TEXTURE2D_DESC {
-                                Width: td.Width,
-                                Height: td.Height,
-                                MipLevels: 1,
-                                ArraySize: 1,
-                                Format: td.Format,
-                                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                                Usage: D3D11_USAGE_DEFAULT,
-                                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                                CPUAccessFlags: 0,
-                                MiscFlags: 0,
-                            };
-                            let mut nt = None;
-                            if g.dev.CreateTexture2D(&nd, None, Some(&mut nt)).is_ok() {
-                                let nt = nt.unwrap();
-                                let mut srv = None;
-                                if g.dev.CreateShaderResourceView(&nt, None, Some(&mut srv)).is_ok() {
-                                    desk = Some((nt, srv.unwrap(), td.Format));
-                                }
-                            }
-                        }
-                        if info.LastPresentTime != 0 || need_new {
-                            if let Some((dt, _, _)) = &desk {
-                                g.ctx.CopyResource(dt, &t);
-                            }
-                        }
-                    }
-                    if info.LastPresentTime != 0 || info.LastMouseUpdateTime != 0 {
-                        changed = tick;
-                    }
-                    if info.LastPresentTime != 0 {
-                        last_frame = Instant::now();
-                    }
-                    let _ = d.ReleaseFrame();
+            let mut c = consumers.remove(i);
+            let Kind::Opening { then, reply, path, dir, .. } = c.kind else { unreachable!() };
+            match r {
+                Ok(wr) => {
+                    c.kind = then(wr, c.wq.clone());
+                    // the clock starts with the first frame the encoder can take
+                    c.t0 = Instant::now();
+                    let _ = reply.send(Ok(()));
+                    consumers.insert(i, c);
+                    i += 1;
                 }
-                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
-                Err(_) => {
-                    // access lost (UAC, lock screen, mode change) or anything else: reconnect
-                    dup = None;
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
+                Err(e) => {
+                    let _ = match dir {
+                        Some(d) => std::fs::remove_dir_all(d),
+                        None => std::fs::remove_file(path),
+                    };
+                    let _ = reply.send(Err(e.message()));
                 }
             }
-            if Instant::now() < due {
+        }
+        if consumers.is_empty() {
+            // linger briefly so back-to-back commands reuse the engine
+            let since = *idle_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_millis(400) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        idle_since = None;
+
+        // ---- keep the capture healthy
+        if last_check.elapsed() > Duration::from_millis(500) {
+            last_check = Instant::now();
+            if factory.as_ref().is_some_and(|f| !f.IsCurrent().as_bool()) {
+                // the display setup changed: find this monitor again and re-read its HDR values
+                factory = CreateDXGIFactory1::<IDXGIFactory1>().ok();
+                let (cx, cy) = ((out.rect.left + out.rect.right) / 2, (out.rect.top + out.rect.bottom) / 2);
+                let all = outputs();
+                let fresh = all.iter().position(|o| o.rect == out.rect).or_else(|| all.iter().position(|o| cx >= o.rect.left && cx < o.rect.right && cy >= o.rect.top && cy < o.rect.bottom));
+                if let Some(i) = fresh {
+                    out = all.into_iter().nth(i).unwrap();
+                    hdr = hdr_of(&out);
+                }
+                dup = None;
+            }
+            // No new picture for a long while: reconnect, in case the duplication
+            // silently died. (Not sooner: re-creating it costs a visible hitch,
+            // and a still screen legitimately sends nothing.)
+            if dup.is_some() && last_frame.elapsed() > Duration::from_secs(10) {
+                dup = duplicate(&out.output, &g.dev).ok();
+                last_frame = Instant::now();
+            }
+        }
+
+        // ---- grab desktop updates until the next frame is due
+        let opening = |c: &Consumer| matches!(c.kind, Kind::Opening { .. });
+        // (only encoders still starting: keep the desktop picture fresh meanwhile)
+        let due = consumers.iter().filter(|c| !opening(c)).map(|c| c.due()).min().unwrap_or_else(|| Instant::now() + Duration::from_millis(5));
+        let left = due.saturating_duration_since(Instant::now());
+        let wait = left.as_micros().div_ceil(1000) as u32;
+        let Some(d) = &dup else {
+            dup = duplicate(&out.output, &g.dev).ok();
+            if dup.is_none() {
+                std::thread::sleep(Duration::from_millis(100));
+                // still failing: the output object itself may be stale
+                if let Some(o) = outputs().into_iter().find(|o| o.rect == out.rect) {
+                    hdr = hdr_of(&o);
+                    out = o;
+                }
+            }
+            last_frame = Instant::now();
+            continue;
+        };
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut res: Option<IDXGIResource> = None;
+        match d.AcquireNextFrame(wait, &mut info, &mut res) {
+            Ok(()) => {
+                if let Some(Ok(t)) = res.map(|r| r.cast::<ID3D11Texture2D>()) {
+                    let mut td = D3D11_TEXTURE2D_DESC::default();
+                    t.GetDesc(&mut td);
+                    let need_new = match &desk {
+                        Some((dt, _, f)) => {
+                            let mut dd = D3D11_TEXTURE2D_DESC::default();
+                            dt.GetDesc(&mut dd);
+                            *f != td.Format || dd.Width != td.Width || dd.Height != td.Height
+                        }
+                        None => true,
+                    };
+                    if need_new {
+                        let nd = tex_desc(td.Width, td.Height, td.Format, D3D11_BIND_SHADER_RESOURCE.0 as u32, 0);
+                        let mut nt = None;
+                        if g.dev.CreateTexture2D(&nd, None, Some(&mut nt)).is_ok() {
+                            let nt = nt.unwrap();
+                            let mut srv = None;
+                            if g.dev.CreateShaderResourceView(&nt, None, Some(&mut srv)).is_ok() {
+                                desk = Some((nt, srv.unwrap(), td.Format));
+                            }
+                        }
+                    }
+                    if info.LastPresentTime != 0 || need_new {
+                        if let Some((dt, _, _)) = &desk {
+                            g.ctx.CopyResource(dt, &t);
+                        }
+                    }
+                }
+                if info.LastPresentTime != 0 || info.LastMouseUpdateTime != 0 {
+                    serial += 1;
+                }
+                if info.LastPresentTime != 0 {
+                    last_frame = Instant::now();
+                }
+                let _ = d.ReleaseFrame();
+            }
+            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
+            Err(_) => {
+                // access lost (UAC, lock screen, mode change) or anything else: reconnect
+                dup = None;
+                std::thread::sleep(Duration::from_millis(10));
                 continue;
             }
-            let Some((_, srv, fmt)) = &desk else { continue };
-            let is_hdr = *fmt == DXGI_FORMAT_R16G16B16A16_FLOAT;
-            for c in consumers.iter_mut() {
-                // encode only when something changed (plus a heartbeat twice a second)
-                let due_write = match c.last {
-                    None => true,
-                    Some(l) => changed >= l + 1 || tick >= l + (fps as u64 / 2).max(1),
-                };
-                let tex = if due_write { Some(render(&g, srv, (is_hdr, hdr.1, hdr.2), c, &mut cur)) } else { None };
-                let t = (tick - c.start) as i64 * period;
-                let (w, h) = (c.w, c.h);
-                match &mut c.kind {
-                    Kind::Record { wr, frames, .. } => {
-                        if let Some(tex) = &tex {
-                            if write_frame(wr, tex, t, period).is_ok() {
-                                *frames += 1;
-                                c.last = Some(tick);
-                            }
+        }
+        let now = Instant::now();
+        if now < due {
+            continue;
+        }
+        let Some((_, srv, fmt)) = &desk else { continue };
+        let is_hdr = *fmt == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        for c in consumers.iter_mut() {
+            if opening(c) || c.due() > now {
+                continue;
+            }
+            let started = Instant::now();
+            let (slot, fps, w, h) = (c.tick, c.fps, c.w, c.h);
+            let dur = ts(slot + 1, fps) - ts(slot, fps);
+            // encode only when something changed (plus a heartbeat twice a second)
+            let want = c.last.is_none_or(|l| serial != c.seen || slot >= l + (fps as u64 / 2).max(1));
+            if want {
+                match render(&g, srv, (is_hdr, hdr.1, hdr.2), c, &mut cur) {
+                    Some(sample) => {
+                        let target = match &c.kind {
+                            Kind::Record { wr, .. } => Some((wr.clone(), ts(slot, fps))),
+                            Kind::Replay(rp) => rp.cur.as_ref().map(|(wr, seg)| (wr.clone(), ts(slot, fps) - ts(seg.start, fps))),
+                            Kind::Opening { .. } => None,
+                        };
+                        // hand the frame to the writer thread; the timestamp is the
+                        // capture time, however long the encoder takes
+                        let ok = target.is_some_and(|(wr, t)| c.wq.send(WMsg::Write(SendBox((wr, sample)), t, dur)).is_ok());
+                        if ok {
+                            c.last = Some(slot);
+                            c.seen = serial;
+                            ST_FRAMES.fetch_add(1, SeqCst);
                         }
                     }
-                    Kind::Replay(rp) => {
-                        if let Some((wr, seg)) = &mut rp.cur {
-                            if let Some(tex) = &tex {
-                                let lt = (tick - seg.start) as i64 * period;
-                                if write_frame(wr, tex, lt, period).is_ok() {
-                                    c.last = Some(tick);
-                                }
-                            }
-                            seg.frames = tick - seg.start + 1;
-                            let f = seg.frames;
-                            let per_seg = seg_secs() * fps as u64;
-                            if f >= per_seg / 2 {
-                                prepare_next(rp, &g, w, h, fps);
-                            }
-                            if f >= per_seg {
-                                rotate(rp, &g, w, h, fps, tick + 1, false);
-                            }
-                        }
+                    // every surface is still in the encoder: skip, the next slot retries
+                    None => {
+                        ST_BUSY.fetch_add(1, SeqCst);
                     }
                 }
             }
-            tick += 1;
+            if let Kind::Replay(rp) = &mut c.kind {
+                let mut full = false;
+                if let Some((_, seg)) = &mut rp.cur {
+                    seg.frames = slot + 1 - seg.start;
+                    full = seg.frames >= SEG_SECS * fps as u64;
+                }
+                prepare_next(rp, &g, w, h, fps);
+                if full {
+                    rotate(rp, &g, w, h, fps, slot + 1, false);
+                }
+            }
+            c.tick += 1;
             // fell behind (e.g. a stall)? skip ahead instead of bursting frames
-            let now_tick = (t0.elapsed().as_nanos() * fps as u128 / 1_000_000_000) as u64;
-            if now_tick > tick + 2 {
-                tick = now_tick;
+            let now_tick = (c.t0.elapsed().as_nanos() * fps as u128 / 1_000_000_000) as u64;
+            if now_tick > c.tick + 2 {
+                ST_LATE.fetch_add((now_tick - c.tick) as usize, SeqCst);
+                c.tick = now_tick;
             }
-        }
-        for c in consumers {
-            if let Kind::Record { wr, .. } = c.kind {
-                let _ = wr.Finalize();
-            }
-        }
-        // a command that raced with shutdown: tell the caller instead of hanging
-        while let Ok(c) = rx.try_recv() {
-            fail(c, "Capture engine was restarting, please try again".into());
+            ST_SLOW.fetch_max(started.elapsed().as_micros() as usize, SeqCst);
         }
     }
 }
@@ -1466,8 +1806,8 @@ fn engine(mon: RECT, fps: u32, rx: Receiver<Cmd>) {
 /// Joins replay segments into one MP4 without re-encoding, starting at the last
 /// keyframe before `cutoff_tick`.
 unsafe fn merge(segs: &[(PathBuf, u64)], cutoff_tick: u64, fps: u32, out: &Path) -> windows::core::Result<f64> {
-    let period = 10_000_000i64 / fps as i64;
-    let cutoff = cutoff_tick as i64 * period;
+    let period = ts(1, fps);
+    let cutoff = ts(cutoff_tick, fps);
     let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     let mut wr: Option<IMFSinkWriter> = None;
     let mut base: Option<i64> = None;
@@ -1487,7 +1827,7 @@ unsafe fn merge(segs: &[(PathBuf, u64)], cutoff_tick: u64, fps: u32, out: &Path)
             wr = Some(w);
         }
         let w = wr.as_ref().unwrap();
-        let off = *start as i64 * period;
+        let off = ts(*start, fps);
         loop {
             let mut flags = 0u32;
             let mut sample: Option<IMFSample> = None;
@@ -1596,6 +1936,113 @@ pub fn probe(input: &str, out: &str) {
         let _ = buf.Unlock();
         let img = crate::util::Img { w, h, px, alpha: false };
         let _ = std::fs::write(out, crate::gfx::encode_png(&img));
+    }
+}
+
+/// Dev helper for the self-test: decodes every frame of `input` and follows the
+/// test window's moving bar (screen 40,40; bar moves 7 px per drawn frame, wraps
+/// at 300) to find frames that go backwards (flicker), repeats and stalls. `ox, oy`
+/// is the video's top-left on screen.
+pub fn analyze(input: &str, ox: i32, oy: i32) -> String {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if !mf_ready() {
+            return "Media Foundation unavailable".into();
+        }
+        let mut attrs = None;
+        let _ = MFCreateAttributes(&mut attrs, 1);
+        let attrs = attrs.unwrap();
+        let _ = attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+        let Ok(r) = MFCreateSourceReaderFromURL(&HSTRING::from(input), &attrs) else { return format!("can't open {input}") };
+        let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        let t = MFCreateMediaType().unwrap();
+        let _ = t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video);
+        let _ = t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32);
+        if r.SetCurrentMediaType(stream, None, &t).is_err() {
+            return "can't decode to RGB32".into();
+        }
+        let cur = r.GetCurrentMediaType(stream).unwrap();
+        let size = cur.GetUINT64(&MF_MT_FRAME_SIZE).unwrap_or(0);
+        let (w, h) = ((size >> 32) as i32, (size & 0xFFFF_FFFF) as i32);
+        let (mut n, mut first_t, mut last_t) = (0u64, None::<i64>, 0i64);
+        let mut gaps: Vec<i64> = Vec::new();
+        let mut prev_x: Option<i32> = None;
+        let (mut back, mut same, mut stall, mut seen) = (0u32, 0u32, 0u32, 0u32);
+        let mut back_at: Vec<f64> = Vec::new();
+        let mut stall_at: Vec<(f64, i32)> = Vec::new();
+        loop {
+            let mut flags = 0u32;
+            let mut s = None;
+            let mut ts = 0i64;
+            if r.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut s)).is_err() || flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                break;
+            }
+            let Some(s) = s else { continue };
+            n += 1;
+            if first_t.is_some() {
+                gaps.push(ts - last_t);
+            } else {
+                first_t = Some(ts);
+            }
+            last_t = ts;
+            let Ok(buf) = s.ConvertToContiguousBuffer() else { continue };
+            let mut p = std::ptr::null_mut();
+            let mut len = 0u32;
+            if buf.Lock(&mut p, None, Some(&mut len)).is_err() {
+                continue;
+            }
+            let pitch = (len as i32 / h.max(1)).max(w * 4) as isize;
+            // middle of the bar's height, inside the test window
+            let y = 140 - oy;
+            let mut x_found = None;
+            if y >= 0 && y < h {
+                let row = p.offset(y as isize * pitch) as *const u32;
+                for x in 0..300 {
+                    let vx = 40 + x - ox;
+                    if vx < 0 || vx >= w {
+                        continue;
+                    }
+                    let px = *row.add(vx as usize);
+                    let (rr, gg, bb) = ((px >> 16) & 255, (px >> 8) & 255, px & 255);
+                    let d = (rr as i32 - 0x20).abs() + (gg as i32 - 0x20).abs() + (bb as i32 - 0x20).abs();
+                    if d > 60 {
+                        x_found = Some(x);
+                        break;
+                    }
+                }
+            }
+            let _ = buf.Unlock();
+            if let Some(x) = x_found {
+                seen += 1;
+                if let Some(px) = prev_x {
+                    let dx = (x - px).rem_euclid(294);
+                    if dx == 0 {
+                        same += 1;
+                    } else if dx > 150 {
+                        back += 1;
+                        if back_at.len() < 12 {
+                            back_at.push(ts as f64 / 1e7);
+                        }
+                    } else if dx > 7 * 6 && px < 230 && x > 60 {
+                        // (frames next to the wrap-around are ambiguous: ignored)
+                        stall += 1;
+                        if stall_at.len() < 40 {
+                            stall_at.push(((ts as f64 / 1e5).round() / 100.0, dx / 7));
+                        }
+                    }
+                }
+                prev_x = Some(x);
+            }
+        }
+        gaps.sort();
+        let dur = (last_t - first_t.unwrap_or(0)) as f64 / 1e7;
+        let med = gaps.get(gaps.len() / 2).copied().unwrap_or(0) as f64 / 1e4;
+        let maxg = gaps.last().copied().unwrap_or(0) as f64 / 1e4;
+        let p99 = gaps.get(gaps.len() * 99 / 100).copied().unwrap_or(0) as f64 / 1e4;
+        let neg = gaps.iter().filter(|g| **g <= 0).count();
+        format!(
+            "{input}\n  {n} frames {w}x{h}, {dur:.2}s; frame gap median {med:.1}ms p99 {p99:.1}ms max {maxg:.1}ms; non-increasing timestamps {neg}\n  bar seen in {seen} frames: backwards {back} {back_at:?}, repeated {same}, jumps >6 steps {stall} (at s, steps) {stall_at:?}"
+        )
     }
 }
 

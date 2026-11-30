@@ -15,9 +15,12 @@ pub struct Config {
     pub theme: u8,
     pub replay: bool,
     pub replay_secs: u32,
-    pub fps: u32,
-    /// maximum video height in pixels (0 = native, never upscaled)
-    pub res: u32,
+    /// screen recordings: frame rate, and maximum video height in pixels (0 = native, never upscaled)
+    pub rec_fps: u32,
+    pub rec_res: u32,
+    /// replay clips: the same, set separately (e.g. a lighter buffer that runs all the time)
+    pub replay_fps: u32,
+    pub replay_res: u32,
     pub video_folder: String,
 }
 
@@ -195,10 +198,17 @@ impl Config {
             theme: 0,
             replay: false,
             replay_secs: 60,
-            fps: 30,
-            res: 0,
+            rec_fps: 30,
+            rec_res: 0,
+            replay_fps: 30,
+            replay_res: 0,
             video_folder: Self::default_video_folder(),
         };
+        // older versions had one frame rate / resolution for both
+        let (mut old_fps, mut old_res) = (None, None);
+        let (mut has_fps, mut has_res) = ([false; 2], [false; 2]);
+        let fps = |v: &str| v.parse::<u32>().unwrap_or(30).clamp(FPS_MIN, FPS_MAX);
+        let res = |v: &str| v.parse::<u32>().unwrap_or(0).min(4320);
         if let Ok(s) = std::fs::read_to_string(std::path::Path::new(&Self::dir()).join("settings.ini")) {
             for line in s.lines() {
                 if let Some((k, v)) = line.split_once('=') {
@@ -213,8 +223,12 @@ impl Config {
                         "theme" => c.theme = v.parse::<u8>().unwrap_or(0).min(2),
                         "replay" => c.replay = v == "1",
                         "replay_secs" => c.replay_secs = v.parse::<u32>().unwrap_or(60).clamp(CLIP_MIN, CLIP_MAX),
-                        "fps" => c.fps = v.parse::<u32>().unwrap_or(30).clamp(FPS_MIN, FPS_MAX),
-                        "res" => c.res = v.parse::<u32>().unwrap_or(0).min(4320),
+                        "fps" => old_fps = Some(fps(v)),
+                        "res" => old_res = Some(res(v)),
+                        "rec_fps" => (c.rec_fps, has_fps[0]) = (fps(v), true),
+                        "rec_res" => (c.rec_res, has_res[0]) = (res(v), true),
+                        "replay_fps" => (c.replay_fps, has_fps[1]) = (fps(v), true),
+                        "replay_res" => (c.replay_res, has_res[1]) = (res(v), true),
                         k => {
                             if let Some(i) = ACTION_KEYS.iter().position(|a| *a == k) {
                                 c.binds[i] = parse_binds(v);
@@ -224,6 +238,14 @@ impl Config {
                 }
             }
         }
+        if let Some(f) = old_fps {
+            c.rec_fps = if has_fps[0] { c.rec_fps } else { f };
+            c.replay_fps = if has_fps[1] { c.replay_fps } else { f };
+        }
+        if let Some(r) = old_res {
+            c.rec_res = if has_res[0] { c.rec_res } else { r };
+            c.replay_res = if has_res[1] { c.replay_res } else { r };
+        }
         c
     }
     pub fn save(&self) {
@@ -231,7 +253,7 @@ impl Config {
         let _ = std::fs::create_dir_all(&d);
         let b = |v: bool| if v { "1" } else { "0" };
         let mut s = format!(
-            "copy={}\nsave={}\noverride={}\nfolder={}\nvideo_folder={}\ntheme={}\nreplay={}\nreplay_secs={}\nfps={}\nres={}\nwarn_plain_keys={}\n",
+            "copy={}\nsave={}\noverride={}\nfolder={}\nvideo_folder={}\ntheme={}\nreplay={}\nreplay_secs={}\nrec_fps={}\nrec_res={}\nreplay_fps={}\nreplay_res={}\nwarn_plain_keys={}\n",
             b(self.copy),
             b(self.save),
             b(self.override_keys),
@@ -240,8 +262,10 @@ impl Config {
             self.theme,
             b(self.replay),
             self.replay_secs,
-            self.fps,
-            self.res,
+            self.rec_fps,
+            self.rec_res,
+            self.replay_fps,
+            self.replay_res,
             b(self.warn_plain)
         );
         for (i, k) in ACTION_KEYS.iter().enumerate() {

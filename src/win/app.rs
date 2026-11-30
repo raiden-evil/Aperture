@@ -35,6 +35,13 @@ pub fn app() -> &'static mut App {
     APP.get()
 }
 
+/// Dev helper (`--render-settings`): just enough app state to paint the settings window.
+pub unsafe fn init_for_preview(cfg: Config) {
+    crate::theme::set(cfg.theme);
+    let hinst = GetModuleHandleW(null());
+    APP.set(App { main: null_mut(), hinst, cfg, icon: null_mut(), icon_sm: null_mut(), taskbar_created: 0, pending: 0 });
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Out {
     Default,
@@ -177,9 +184,13 @@ pub unsafe fn replay_apply() {
         crate::media::stop_replay();
         return;
     }
-    let (secs, fps, res, dir) = (c.replay_secs, c.fps, c.res, Config::replay_dir());
+    // sent from here so quick changes apply in order; only the wait for the
+    // encoder happens on another thread. A new frame rate or resolution swaps
+    // the buffer, a new length keeps it.
+    let answer = crate::media::request_replay(c.replay_secs, c.replay_fps, c.replay_res, Config::replay_dir());
     std::thread::spawn(move || {
-        if let Err(e) = crate::media::start_replay(secs, fps, res, dir) {
+        let r = answer.recv_timeout(std::time::Duration::from_secs(10)).unwrap_or_else(|_| Err("The video encoder didn't start".into()));
+        if let Err(e) = r {
             crate::media::report(crate::media::MediaEvent::Error(format!("Replay clips couldn't start: {e}")));
         }
     });
