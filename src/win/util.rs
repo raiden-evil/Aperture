@@ -154,3 +154,63 @@ pub unsafe fn open_path(p: &str) {
 pub fn rect_has(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
+
+/// Windows' file picker. With `files` = None it picks a folder; with
+/// Some((name, "*.png;*.jpg")) it picks one file of those types. `start` is
+/// where it opens the first time (afterwards Windows reopens the last folder).
+pub unsafe fn file_dialog(owner: HWND, start: &str, title: &str, files: Option<(&str, &str)>) -> Option<String> {
+    use windows_sys::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+    use windows_sys::Win32::UI::Shell::SHCreateItemFromParsingName;
+    let clsid = GUID::from_u128(0xDC1C5A9C_E88A_4DDE_A5A1_60F82A20AEF7);
+    let iid = GUID::from_u128(0xD57C7288_D4AD_4768_BE02_9D969532D960);
+    let iid_item = GUID::from_u128(0x43826D1E_E718_42EE_BC55_A1E261C37BFE);
+    let mut dlg: *mut c_void = null_mut();
+    if CoCreateInstance(&clsid, null_mut(), CLSCTX_INPROC_SERVER, &iid, &mut dlg) < 0 || dlg.is_null() {
+        return None;
+    }
+    // IFileOpenDialog vtable slots
+    let vt = *(dlg as *const *const usize);
+    let show: unsafe extern "system" fn(*mut c_void, HWND) -> i32 = std::mem::transmute(*vt.add(3));
+    let set_types: unsafe extern "system" fn(*mut c_void, u32, *const [*const u16; 2]) -> i32 = std::mem::transmute(*vt.add(4));
+    let set_options: unsafe extern "system" fn(*mut c_void, u32) -> i32 = std::mem::transmute(*vt.add(9));
+    let get_options: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 = std::mem::transmute(*vt.add(10));
+    let set_default: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 = std::mem::transmute(*vt.add(11));
+    let set_folder: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 = std::mem::transmute(*vt.add(12));
+    let set_title: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 = std::mem::transmute(*vt.add(17));
+    let get_result: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = std::mem::transmute(*vt.add(20));
+    let mut o = 0u32;
+    get_options(dlg, &mut o);
+    // FOS_FORCEFILESYSTEM, plus FOS_PICKFOLDERS or FOS_FILEMUSTEXIST
+    set_options(dlg, o | 0x40 | if files.is_some() { 0x1000 } else { 0x20 });
+    set_title(dlg, wz(title).as_ptr());
+    let names = files.map(|(n, spec)| (wz(n), wz(spec)));
+    if let Some((n, spec)) = &names {
+        let filter = [n.as_ptr(), spec.as_ptr()];
+        set_types(dlg, 1, &filter);
+    }
+    if files.is_none() {
+        let _ = std::fs::create_dir_all(start);
+    }
+    let mut si: *mut c_void = null_mut();
+    if SHCreateItemFromParsingName(wz(start).as_ptr(), null_mut(), &iid_item, &mut si) >= 0 && !si.is_null() {
+        // a folder to change is opened right there; a file is looked for where the last one was
+        if files.is_some() { set_default(dlg, si) } else { set_folder(dlg, si) };
+        crate::gfx::com_release(si);
+    }
+    let mut out = None;
+    if show(dlg, owner) >= 0 {
+        let mut item: *mut c_void = null_mut();
+        if get_result(dlg, &mut item) >= 0 && !item.is_null() {
+            let ivt = *(item as *const *const usize);
+            let get_name: unsafe extern "system" fn(*mut c_void, u32, *mut *mut u16) -> i32 = std::mem::transmute(*ivt.add(5));
+            let mut p: *mut u16 = null_mut();
+            if get_name(item, 0x8005_8000, &mut p) >= 0 && !p.is_null() {
+                out = Some(from_wide(p));
+                CoTaskMemFree(p as *const c_void);
+            }
+            crate::gfx::com_release(item);
+        }
+    }
+    crate::gfx::com_release(dlg);
+    out
+}

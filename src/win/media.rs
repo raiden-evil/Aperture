@@ -637,7 +637,40 @@ impl Gpu {
     }
 }
 
-unsafe fn make_writer(path: &Path, w: u32, h: u32, fps: u32, mgr: &IMFDXGIDeviceManager, nv12: bool) -> windows::core::Result<IMFSinkWriter> {
+/// Says the video is BT.709 limited range, which is what the NV12 shader writes.
+/// Without it players guess, and for small (SD-sized) recordings they guess
+/// BT.601, which shifts reds and greens.
+unsafe fn tag_color(t: &IMFMediaType) -> windows::core::Result<()> {
+    t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+    t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+    t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+    t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)
+}
+
+/// Encoder settings, best first. Variable bitrate: a still screen costs next to
+/// nothing (the replay buffer runs all day, so this is most of its disk writes)
+/// while motion may use up to twice the average. A keyframe every `key_secs`:
+/// replay clips are cut at keyframes, so this is how close a clip's length is
+/// to what was asked for. Encoders that refuse a setting get the next set; the
+/// last one is empty (the encoder's own defaults).
+unsafe fn encoder_settings(w: u32, h: u32, fps: u32, key_secs: u32) -> Vec<Option<IMFAttributes>> {
+    let rate = bitrate(w, h, fps);
+    let make = |vbr: bool| -> Option<IMFAttributes> {
+        let mut a = None;
+        MFCreateAttributes(&mut a, 4).ok()?;
+        let a = a?;
+        a.SetUINT32(&CODECAPI_AVEncMPVGOPSize, (fps * key_secs).max(1)).ok()?;
+        if vbr {
+            a.SetUINT32(&CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32).ok()?;
+            a.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, rate).ok()?;
+            a.SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, rate.saturating_mul(2)).ok()?;
+        }
+        Some(a)
+    };
+    vec![make(true), make(false), None]
+}
+
+unsafe fn make_writer(path: &Path, w: u32, h: u32, fps: u32, mgr: &IMFDXGIDeviceManager, nv12: bool, key_secs: u32) -> windows::core::Result<IMFSinkWriter> {
     let mut attrs = None;
     MFCreateAttributes(&mut attrs, 4)?;
     let attrs = attrs.unwrap();
@@ -655,6 +688,7 @@ unsafe fn make_writer(path: &Path, w: u32, h: u32, fps: u32, mgr: &IMFDXGIDevice
     out.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
     out.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
     out.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
+    let _ = tag_color(&out);
     let idx = wr.AddStream(&out)?;
     let inp = MFCreateMediaType()?;
     inp.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -663,7 +697,17 @@ unsafe fn make_writer(path: &Path, w: u32, h: u32, fps: u32, mgr: &IMFDXGIDevice
     inp.SetUINT64(&MF_MT_FRAME_SIZE, size)?;
     inp.SetUINT64(&MF_MT_FRAME_RATE, rate)?;
     inp.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
-    wr.SetInputMediaType(idx, &inp, None)?;
+    if nv12 {
+        let _ = tag_color(&inp);
+    }
+    let mut set = Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+    for params in encoder_settings(w, h, fps, key_secs) {
+        set = wr.SetInputMediaType(idx, &inp, params.as_ref());
+        if set.is_ok() {
+            break;
+        }
+    }
+    set?;
     wr.BeginWriting()?;
     Ok(wr)
 }
@@ -840,14 +884,19 @@ impl Kind {
 }
 
 /// Opens an encoder + MP4 writer on another thread.
-unsafe fn open_async(path: &Path, w: u32, h: u32, fps: u32, g: &Gpu, nv12: bool) -> WriterRx {
+/// Keyframe spacing: replay segments 1 s (clip cuts land within a second of the
+/// asked length), recordings 2 s (quick seeking, a little smaller).
+const KEY_SECS_REPLAY: u32 = 1;
+const KEY_SECS_RECORD: u32 = 2;
+
+unsafe fn open_async(path: &Path, w: u32, h: u32, fps: u32, g: &Gpu, nv12: bool, key_secs: u32) -> WriterRx {
     let path = path.to_path_buf();
     let mgr = SendBox(g.mgr.clone());
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         let mgr = mgr;
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let r = unsafe { make_writer(&path, w, h, fps, &mgr.0, nv12) };
+        let r = unsafe { make_writer(&path, w, h, fps, &mgr.0, nv12, key_secs) };
         let _ = tx.send(SendBox(r));
     });
     rx
@@ -1299,7 +1348,7 @@ fn seg_path(dir: &Path, seq: u64) -> PathBuf {
 /// while and must not hold up capture).
 unsafe fn prepare_next(rp: &mut Replay, g: &Gpu, w: u32, h: u32, fps: u32) {
     if rp.next.is_none() {
-        rp.next = Some(open_async(&seg_path(&rp.dir, rp.seq + 1), w, h, fps, g, rp.nv12));
+        rp.next = Some(open_async(&seg_path(&rp.dir, rp.seq + 1), w, h, fps, g, rp.nv12, KEY_SECS_REPLAY));
     }
 }
 
@@ -1480,7 +1529,7 @@ unsafe fn run_engine(id: u64, mon: RECT, rx: &Receiver<Cmd>) {
                 Cmd::Record { id, rect, path, fps, res, reply } => {
                     let mut reply = Some(reply);
                     let r = make_consumer(&g, &out.rect, rect, res, fps, |w, h, nv12| Kind::Opening {
-                        rx: open_async(&path, w, h, fps, &g, nv12),
+                        rx: open_async(&path, w, h, fps, &g, nv12, KEY_SECS_RECORD),
                         then: Box::new({
                             let path = path.clone();
                             move |wr, _| Kind::Record { id, path, wr }
@@ -1523,7 +1572,7 @@ unsafe fn run_engine(id: u64, mon: RECT, rx: &Receiver<Cmd>) {
                     let p = seg_path(&sdir, 0);
                     let mut reply = Some(reply);
                     let r = make_consumer(&g, &out.rect, out.rect, res, fps, |w, h, nv12| Kind::Opening {
-                        rx: open_async(&p, w, h, fps, &g, nv12),
+                        rx: open_async(&p, w, h, fps, &g, nv12, KEY_SECS_REPLAY),
                         then: Box::new({
                             let (p, sdir) = (p.clone(), sdir.clone());
                             move |wr, wq| {
@@ -2040,10 +2089,41 @@ pub fn analyze(input: &str, ox: i32, oy: i32) -> String {
         let maxg = gaps.last().copied().unwrap_or(0) as f64 / 1e4;
         let p99 = gaps.get(gaps.len() * 99 / 100).copied().unwrap_or(0) as f64 / 1e4;
         let neg = gaps.iter().filter(|g| **g <= 0).count();
+        let mb = std::fs::metadata(input).map(|m| m.len() as f64 / 1e6).unwrap_or(0.0);
         format!(
-            "{input}\n  {n} frames {w}x{h}, {dur:.2}s; frame gap median {med:.1}ms p99 {p99:.1}ms max {maxg:.1}ms; non-increasing timestamps {neg}\n  bar seen in {seen} frames: backwards {back} {back_at:?}, repeated {same}, jumps >6 steps {stall} (at s, steps) {stall_at:?}"
+            "{input}\n  {n} frames {w}x{h}, {dur:.2}s, {mb:.2} MB ({:.1} Mbit/s); frame gap median {med:.1}ms p99 {p99:.1}ms max {maxg:.1}ms; non-increasing timestamps {neg}\n  {}\n  bar seen in {seen} frames: backwards {back} {back_at:?}, repeated {same}, jumps >6 steps {stall} (at s, steps) {stall_at:?}",
+            mb * 8.0 / dur.max(0.001),
+            keyframes(input)
         )
     }
+}
+
+/// Keyframes in the compressed stream (how far a clip cut can land from where it was asked for).
+unsafe fn keyframes(input: &str) -> String {
+    let Ok(r) = MFCreateSourceReaderFromURL(&HSTRING::from(input), None) else { return "keyframes: can't open".into() };
+    let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    let mut keys: Vec<i64> = Vec::new();
+    loop {
+        let mut flags = 0u32;
+        let mut s: Option<IMFSample> = None;
+        let mut t = 0i64;
+        if r.ReadSample(stream, 0, None, Some(&mut flags), Some(&mut t), Some(&mut s)).is_err() || flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            break;
+        }
+        if s.is_some_and(|s| s.GetUINT32(&MFSampleExtension_CleanPoint).unwrap_or(0) != 0) {
+            keys.push(t);
+        }
+    }
+    let gap = keys.windows(2).map(|w| w[1] - w[0]).max().unwrap_or(0) as f64 / 1e7;
+    let ty = r.GetNativeMediaType(stream, 0).ok();
+    let get = |k: &GUID| ty.as_ref().and_then(|t| t.GetUINT32(k).ok());
+    format!(
+        "keyframes {} (longest gap {gap:.2}s); color: matrix {:?} range {:?} primaries {:?}",
+        keys.len(),
+        get(&MF_MT_YUV_MATRIX),
+        get(&MF_MT_VIDEO_NOMINAL_RANGE),
+        get(&MF_MT_VIDEO_PRIMARIES)
+    )
 }
 
 #[allow(dead_code)]

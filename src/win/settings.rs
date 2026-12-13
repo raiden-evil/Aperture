@@ -1,5 +1,6 @@
 //! Settings window (opened from the tray icon): capture tiles, output options,
-//! and tabs for clipboard history, shortcuts, recording and theme.
+//! and tabs for clipboard history, shortcuts, recording and theme. The gear in
+//! the header opens Advanced settings: the capture toolbar's buttons and colors.
 use crate::app::{self, app};
 use crate::config;
 use crate::gfx::*;
@@ -9,16 +10,12 @@ use crate::overlay::Dib;
 use crate::theme::{self, Pal, pal};
 use crate::util::*;
 use crate::{clip, store, toast};
-use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::GdiPlus::GpBitmap;
-use windows_sys::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
-use windows_sys::Win32::UI::Shell::SHCreateItemFromParsingName;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -56,6 +53,22 @@ enum Hit {
     VideoFolder,
     OpenVideoFolder,
     Theme(u8),
+    Gear,
+    Back,
+    /// capture toolbar row (position in `cfg.bar`) moved earlier / later
+    BarUp(usize),
+    BarDown(usize),
+    /// annotation tool (id) switched on / off
+    BarTool(u8),
+    ResetBar,
+    Swatch(usize),
+    /// saturation / value square, hue strip, and the R, G, B sliders: dragged, not clicked
+    Sv,
+    Hue,
+    Chan(u8),
+    HexEdit,
+    ResetColors,
+    RedactTop,
 }
 
 /// A number being typed into one of the recording steppers.
@@ -64,6 +77,7 @@ enum Field {
     Clip,
     RecFps,
     ReplayFps,
+    Hex,
 }
 struct Edit {
     field: Field,
@@ -97,6 +111,13 @@ pub struct Settings {
     edit: Option<Edit>,
     /// a single-key shortcut waiting for "Use anyway": (action, slot, shortcut, don't ask again)
     confirm: Option<(usize, usize, config::Bind, bool)>,
+    /// 0 = main page, 1 = Advanced settings
+    page: u8,
+    /// the color preset being edited, and it as hue (0-360), saturation, value
+    swatch: usize,
+    hsv: (f32, f32, f32),
+    /// the color control being dragged
+    drag: Option<Hit>,
 }
 
 static SET: G<Settings> = G::new();
@@ -205,13 +226,21 @@ fn segmented(g: &Gfx, items: &mut Vec<(Hit, [f32; 4])>, x: f32, y: f32, w: f32, 
 /// `− value +` control. Clicking the value turns it into a text field (`edit`).
 #[allow(clippy::too_many_arguments)]
 fn stepper(g: &Gfx, items: &mut Vec<(Hit, [f32; 4])>, right: f32, y: f32, value: &str, edit: Option<&Edit>, hits: (Hit, Hit, Hit), hv: Option<Hit>) {
-    let p = pal();
     let (minus_h, val_h, plus_h) = hits;
     let plus = [right - 28.0, y, 28.0, 28.0];
     let val = [plus[0] - 82.0, y, 78.0, 28.0];
     let minus = [val[0] - 32.0, y, 28.0, 28.0];
     pill(g, minus[0], minus[1], minus[2], minus[3], "−", false, hv == Some(minus_h));
     pill(g, plus[0], plus[1], plus[2], plus[3], "+", false, hv == Some(plus_h));
+    text_field(g, val, value, edit, hv == Some(val_h));
+    items.push((minus_h, minus));
+    items.push((val_h, val));
+    items.push((plus_h, plus));
+}
+
+/// A value that turns into a text field when clicked (`edit` while typing).
+fn text_field(g: &Gfx, val: [f32; 4], value: &str, edit: Option<&Edit>, hover: bool) {
+    let p = pal();
     let field = Path::rrect(val[0], val[1], val[2], val[3], 7.0);
     if let Some(e) = edit {
         g.fill_v(&field, val[1], val[1] + val[3], if p.dark { 0xFF1D3357 } else { 0xFFF4F8FF }, if p.dark { 0xFF16294A } else { 0xFFE6EFFF });
@@ -225,16 +254,108 @@ fn stepper(g: &Gfx, items: &mut Vec<(Hit, [f32; 4])>, right: f32, y: f32, value:
         let caret = cx + tw / 2.0 + 1.5;
         g.line(caret, val[1] + 7.0, caret, val[1] + val[3] - 7.0, p.link, 1.4);
     } else {
-        let on = hv == Some(val_h);
-        if on {
+        if hover {
             g.fill(&field, p.hover);
             g.stroke(&field, p.btn_line, 1.0);
         }
         g.text(value, val[0], val[1], val[2], val[3], 12.5, p.text, SEMI | CENTER);
     }
-    items.push((minus_h, minus));
-    items.push((val_h, val));
-    items.push((plus_h, plus));
+}
+
+/// Small text link (e.g. "Reset") right-aligned to `right`.
+fn link(g: &Gfx, items: &mut Vec<(Hit, [f32; 4])>, label: &str, right: f32, y: f32, hit: Hit, hv: Option<Hit>) {
+    let p = pal();
+    let r = [right - 70.0, y - 2.0, 70.0, 20.0];
+    g.text(label, r[0], r[1], r[2], r[3], 11.0, if hv == Some(hit) { p.link_hover } else { p.link }, SEMI | RIGHT);
+    items.push((hit, r));
+}
+
+/// Dark hover bubble with the full text, above `r` (or below it near the top).
+fn tooltip(g: &Gfx, text: &str, r: [f32; 4]) {
+    let (tw, _) = g.measure_at(text, 11.5, SEMI);
+    let (bw, bh) = (tw + 20.0, 26.0);
+    let bx = (r[0] + r[2] / 2.0 - bw / 2.0).clamp(8.0, W - 8.0 - bw);
+    let above = r[1] - bh - 6.0;
+    let by = if above >= 8.0 { above } else { r[1] + r[3] + 6.0 };
+    g.fill(&Path::rrect(bx, by + 1.5, bw, bh, bh / 2.0), 0x30000000);
+    let bubble = Path::rrect(bx, by, bw, bh, bh / 2.0);
+    g.fill(&bubble, 0xEE141518);
+    if pal().dark {
+        g.stroke(&bubble, 0x30FFFFFF, 1.0); // stays visible on dark / black themes
+    }
+    g.text(text, bx, by, bw, bh, 11.5, 0xFFFFFFFF, SEMI | CENTER);
+}
+
+fn tip(h: Hit, page: u8) -> Option<&'static str> {
+    Some(match h {
+        Hit::WarnPlain => "Warn about single keys: ask before using a shortcut without Ctrl, Alt or Win",
+        Hit::Gear if page == 0 => "Advanced settings",
+        Hit::Gear => "Back to settings",
+        Hit::BarUp(_) => "Move earlier (left) in the toolbar",
+        Hit::BarDown(_) => "Move later (right) in the toolbar",
+        Hit::HexEdit => "Click to type a color, e.g. #FF8800",
+        Hit::ResetBar => "Default order, every tool shown",
+        Hit::ResetColors => "Back to the original six colors",
+        Hit::Swatch(_) => "Click to edit · press C while capturing to step through the colors",
+        _ => return None,
+    })
+}
+
+// ---------- colors ----------
+fn to_hsv(c: u32) -> (f32, f32, f32) {
+    let (r, g, b) = (((c >> 16) & 255) as f32 / 255.0, ((c >> 8) & 255) as f32 / 255.0, (c & 255) as f32 / 255.0);
+    let max = r.max(g).max(b);
+    let d = max - r.min(g).min(b);
+    let h = if d <= 0.0 {
+        0.0
+    } else if max == r {
+        60.0 * ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    (h, if max > 0.0 { d / max } else { 0.0 }, max)
+}
+
+fn from_hsv(h: f32, s: f32, v: f32) -> u32 {
+    let c = v * s;
+    let hp = (h.rem_euclid(360.0)) / 60.0;
+    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+    let (r, g, b) = match hp as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    let ch = |f: f32| ((f + m) * 255.0).round().clamp(0.0, 255.0) as u32;
+    0xFF00_0000 | ch(r) << 16 | ch(g) << 8 | ch(b)
+}
+
+fn chevron(g: &Gfx, cx: f32, cy: f32, up: bool, c: u32) {
+    let d = if up { -1.0 } else { 1.0 };
+    g.polyline(&[(cx - 4.5, cy - d * 2.2), (cx, cy + d * 2.3), (cx + 4.5, cy - d * 2.2)], c, 1.7);
+}
+
+fn bar_icon(id: u8) -> Icon {
+    match id {
+        0 => Icon::Text,
+        1 => Icon::Blur,
+        2 => Icon::Censor,
+        3 => Icon::Arrow,
+        4 => Icon::Line,
+        5 => Icon::Circle,
+        6 => Icon::Pen,
+        config::BAR_IMAGE => Icon::Image,
+        config::BAR_COLOR => Icon::Color(app().cfg.palette[0]),
+        config::BAR_UNDO => Icon::Undo,
+        config::BAR_SAVE => Icon::Save,
+        config::BAR_COPY => Icon::Copy,
+        _ => Icon::Close,
+    }
 }
 
 /// Miniature of the settings window in a given palette (theme picker).
@@ -291,6 +412,10 @@ pub unsafe fn show() {
             recording: None,
             edit: None,
             confirm: None,
+            page: 0,
+            swatch: 0,
+            hsv: (0.0, 0.0, 0.0),
+            drag: None,
         });
     }
     let st = SET.get();
@@ -309,6 +434,9 @@ pub unsafe fn show() {
     st.hover = None;
     st.edit = None;
     st.confirm = None;
+    st.page = 0;
+    st.drag = None;
+    st.hsv = to_hsv(app().cfg.palette[st.swatch]);
     let hwnd = CreateWindowExW(
         WS_EX_APPWINDOW,
         wz(CLASS).as_ptr(),
@@ -334,7 +462,8 @@ pub unsafe fn show() {
 
 /// Dev helper (`--render-settings <out.png> [tab] [hover]`): paints the settings
 /// window off-screen at 100 % scale, optionally with a number field being edited
-/// (hover "edit") or the replay row hovered (hover "replay").
+/// (hover "edit"), the replay row hovered (hover "replay"), the single-key
+/// warning hovered (hover "warn") or Advanced settings open (hover "advanced").
 pub unsafe fn render_png(out: &str, tab: u8, hover: &str) {
     let cls = wz("AperturePreview");
     let wc = WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), hInstance: app().hinst, lpszClassName: cls.as_ptr(), ..std::mem::zeroed() };
@@ -343,7 +472,12 @@ pub unsafe fn render_png(out: &str, tab: u8, hover: &str) {
     let mut st = Settings {
         hwnd,
         s: 1.0,
-        hover: (hover == "replay").then_some(Hit::Replay),
+        hover: match hover {
+            "replay" => Some(Hit::Replay),
+            "warn" => Some(Hit::WarnPlain),
+            "advanced" => Some(Hit::BarUp(3)),
+            _ => None,
+        },
         items: Vec::new(),
         thumbs: Vec::new(),
         back: None,
@@ -353,6 +487,10 @@ pub unsafe fn render_png(out: &str, tab: u8, hover: &str) {
         recording: None,
         edit: (hover == "edit").then(|| Edit { field: Field::ReplayFps, text: "75".into(), fresh: false }),
         confirm: None,
+        page: (hover == "advanced") as u8,
+        swatch: 0,
+        hsv: to_hsv(app().cfg.palette[0]),
+        drag: None,
     };
     let Some(target) = Dib::new(W as i32, H as i32) else { return };
     st.paint(target.dc);
@@ -496,7 +634,8 @@ impl Settings {
             // header
             icons::camera(&g, 22.0, 14.0, 46.0);
             g.text("Aperture", 78.0, 16.0, 300.0, 28.0, 22.0, p.title, SEMI);
-            g.text("Screenshots at the speed of light", 79.0, 44.0, 300.0, 18.0, 12.5, p.text2, 0);
+            let sub = if self.page == 1 { "Advanced settings" } else { "Screenshots at the speed of light" };
+            g.text(sub, 79.0, 44.0, 300.0, 18.0, 12.5, p.text2, 0);
             let cr = [W - 50.0, 22.0, 28.0, 28.0];
             if hv == Some(Hit::Close) {
                 icons::draw(&g, Icon::Close, cr[0], cr[1], cr[2]);
@@ -508,90 +647,114 @@ impl Settings {
                 g.line(cr[0] + 18.0, cr[1] + 10.0, cr[0] + 10.0, cr[1] + 18.0, p.close_x, 1.6);
             }
             items.push((Hit::Close, cr));
-
-            // ---- left column ----
-            let lx = 22.0;
-            let lw = 360.0;
-            section(&g, lx, 86.0, "CAPTURE");
-            let tw = (lw - 30.0) / 4.0;
-            let tiles = [(Icon::Region, "Region", 0), (Icon::Free, "Freeform", 1), (Icon::Full, "Full screen", 2), (Icon::Record, "Record", 4)];
-            for (i, (ic, name, bind)) in tiles.iter().enumerate() {
-                let x = lx + i as f32 * (tw + 10.0);
-                let on = hv == Some(Hit::Cap(i));
-                let y = if on { 103.0 } else { 104.0 };
-                let th = 86.0;
-                g.fill(&Path::rrect(x, y + 2.0, tw, th, 14.0), if on { 0x1A1F6FEB } else { p.card_shadow });
-                let path = Path::rrect(x, y, tw, th, 14.0);
-                g.fill_v(&path, y, y + th, p.tile0, if on { p.tile_hover1 } else { p.tile1 });
-                g.stroke(&path, if on { 0x902D7FF9 } else { p.tile_line }, 1.0);
-                g.stroke(&Path::rrect(x + 1.0, y + 1.0, tw - 2.0, th - 2.0, 13.0), p.tile_hi, 1.0);
-                icons::draw(&g, *ic, x + (tw - 32.0) / 2.0, y + 11.0, 32.0);
-                g.text(name, x, y + 48.0, tw, 18.0, 12.5, p.text, SEMI | CENTER);
-                g.text(&key_name(*bind), x + 2.0, y + 66.0, tw - 4.0, 14.0, 10.0, p.text3, CENTER);
-                items.push((Hit::Cap(i), [x, 104.0, tw, th]));
+            // gear: Advanced settings (lit while open)
+            let gr = [W - 86.0, 22.0, 28.0, 28.0];
+            if hv == Some(Hit::Gear) {
+                icons::draw(&g, Icon::Gear, gr[0], gr[1], gr[2]);
+            } else {
+                let (cx, cy) = (gr[0] + 14.0, gr[1] + 14.0);
+                let c = Path::circle(cx, cy, 11.0);
+                let open = self.page == 1;
+                g.fill_v(&c, gr[1] + 3.0, gr[1] + 25.0, if open { 0xFF4D96FF } else { p.close0 }, if open { 0xFF1A59CC } else { p.close1 });
+                g.stroke(&c, p.card_line, 1.0);
+                g.fill(&Path::poly(&icons::gear_points(cx, cy, 6.6, 4.9, 8)), if open { 0xFFFFFFFF } else { p.close_x });
+                g.fill(&Path::circle(cx, cy, 2.0), if open { 0xFF2A6FE0 } else { p.close0 });
+            }
+            items.push((Hit::Gear, gr));
+            if self.page == 1 {
+                let br = [W - 162.0, 22.0, 66.0, 28.0];
+                pill(&g, br[0], br[1], br[2], br[3], "‹  Back", false, hv == Some(Hit::Back));
+                items.push((Hit::Back, br));
             }
 
-            section(&g, lx, 206.0, "OUTPUT");
-            let cy = 224.0;
-            card(&g, lx, cy, lw, 138.0);
-            let rows = [(Hit::Copy, "Copy to clipboard", cfg.copy), (Hit::Save, "Save to folder", cfg.save)];
-            for (i, (hit, label, on)) in rows.iter().enumerate() {
-                let y = cy + i as f32 * 46.0;
-                if hv == Some(*hit) {
-                    g.fill(&Path::rrect4(lx + 1.0, y + 1.0, lw - 2.0, 45.0, if i == 0 { 13.0 } else { 0.0 }, if i == 0 { 13.0 } else { 0.0 }, 0.0, 0.0), p.hover);
+            if self.page == 1 {
+                self.paint_advanced(&g, &mut items);
+            } else {
+                // ---- left column ----
+                let lx = 22.0;
+                let lw = 360.0;
+                section(&g, lx, 86.0, "CAPTURE");
+                let tw = (lw - 30.0) / 4.0;
+                let tiles = [(Icon::Region, "Region", 0), (Icon::Free, "Freeform", 1), (Icon::Full, "Full screen", 2), (Icon::Record, "Record", 4)];
+                for (i, (ic, name, bind)) in tiles.iter().enumerate() {
+                    let x = lx + i as f32 * (tw + 10.0);
+                    let on = hv == Some(Hit::Cap(i));
+                    let y = if on { 103.0 } else { 104.0 };
+                    let th = 86.0;
+                    g.fill(&Path::rrect(x, y + 2.0, tw, th, 14.0), if on { 0x1A1F6FEB } else { p.card_shadow });
+                    let path = Path::rrect(x, y, tw, th, 14.0);
+                    g.fill_v(&path, y, y + th, p.tile0, if on { p.tile_hover1 } else { p.tile1 });
+                    g.stroke(&path, if on { 0x902D7FF9 } else { p.tile_line }, 1.0);
+                    g.stroke(&Path::rrect(x + 1.0, y + 1.0, tw - 2.0, th - 2.0, 13.0), p.tile_hi, 1.0);
+                    icons::draw(&g, *ic, x + (tw - 32.0) / 2.0, y + 11.0, 32.0);
+                    g.text(name, x, y + 48.0, tw, 18.0, 12.5, p.text, SEMI | CENTER);
+                    g.text(&key_name(*bind), x + 2.0, y + 66.0, tw - 4.0, 14.0, 10.0, p.text3, CENTER);
+                    items.push((Hit::Cap(i), [x, 104.0, tw, th]));
                 }
-                g.text(label, lx + 16.0, y, 250.0, 46.0, 13.5, p.text, 0);
-                toggle(&g, lx + lw - 60.0, y + 11.0, *on);
-                g.line(lx + 16.0, y + 46.0, lx + lw - 16.0, y + 46.0, p.divider, 1.0);
-                items.push((*hit, [lx, y, lw, 46.0]));
-            }
-            let fy = cy + 92.0;
-            icons::draw(&g, Icon::Folder, lx + 14.0, fy + 12.0, 22.0);
-            g.text(&cfg.folder, lx + 44.0, fy, lw - 44.0 - 138.0, 46.0, 12.0, p.text2, PATH_TRIM);
-            let b1 = [lx + lw - 136.0, fy + 9.0, 66.0, 28.0];
-            let b2 = [lx + lw - 64.0, fy + 9.0, 50.0, 28.0];
-            pill(&g, b1[0], b1[1], b1[2], b1[3], "Change", false, hv == Some(Hit::Folder));
-            pill(&g, b2[0], b2[1], b2[2], b2[3], "Open", false, hv == Some(Hit::OpenFolder));
-            items.push((Hit::Folder, b1));
-            items.push((Hit::OpenFolder, b2));
 
-            section(&g, lx, 378.0, "SHORTCUTS");
-            let sy = 396.0;
-            card(&g, lx, sy, lw, 104.0);
-            let rows2 = [
-                (Hit::Override, "Global shortcuts", "Take over Windows' snipping keys · edit in Shortcuts", cfg.override_keys),
-                (Hit::Autostart, "Start with Windows", "Waits quietly in the system tray", self.autostart),
-            ];
-            for (i, (hit, label, sub, on)) in rows2.iter().enumerate() {
-                let y = sy + i as f32 * 52.0;
-                g.text(label, lx + 16.0, y + 9.0, 280.0, 18.0, 13.5, p.text, 0);
-                g.text(sub, lx + 16.0, y + 28.0, 280.0, 16.0, 11.0, p.text3, 0);
-                toggle(&g, lx + lw - 60.0, y + 14.0, *on);
-                if i == 0 {
-                    g.line(lx + 16.0, y + 52.0, lx + lw - 16.0, y + 52.0, p.divider, 1.0);
+                section(&g, lx, 206.0, "OUTPUT");
+                let cy = 224.0;
+                card(&g, lx, cy, lw, 138.0);
+                let rows = [(Hit::Copy, "Copy to clipboard", cfg.copy), (Hit::Save, "Save to folder", cfg.save)];
+                for (i, (hit, label, on)) in rows.iter().enumerate() {
+                    let y = cy + i as f32 * 46.0;
+                    if hv == Some(*hit) {
+                        g.fill(&Path::rrect4(lx + 1.0, y + 1.0, lw - 2.0, 45.0, if i == 0 { 13.0 } else { 0.0 }, if i == 0 { 13.0 } else { 0.0 }, 0.0, 0.0), p.hover);
+                    }
+                    g.text(label, lx + 16.0, y, 250.0, 46.0, 13.5, p.text, 0);
+                    toggle(&g, lx + lw - 60.0, y + 11.0, *on);
+                    g.line(lx + 16.0, y + 46.0, lx + lw - 16.0, y + 46.0, p.divider, 1.0);
+                    items.push((*hit, [lx, y, lw, 46.0]));
                 }
-                items.push((*hit, [lx, y, lw, 52.0]));
+                let fy = cy + 92.0;
+                icons::draw(&g, Icon::Folder, lx + 14.0, fy + 12.0, 22.0);
+                g.text(&cfg.folder, lx + 44.0, fy, lw - 44.0 - 138.0, 46.0, 12.0, p.text2, PATH_TRIM);
+                let b1 = [lx + lw - 136.0, fy + 9.0, 66.0, 28.0];
+                let b2 = [lx + lw - 64.0, fy + 9.0, 50.0, 28.0];
+                pill(&g, b1[0], b1[1], b1[2], b1[3], "Change", false, hv == Some(Hit::Folder));
+                pill(&g, b2[0], b2[1], b2[2], b2[3], "Open", false, hv == Some(Hit::OpenFolder));
+                items.push((Hit::Folder, b1));
+                items.push((Hit::OpenFolder, b2));
+
+                section(&g, lx, 378.0, "SHORTCUTS");
+                let sy = 396.0;
+                card(&g, lx, sy, lw, 104.0);
+                let rows2 = [
+                    (Hit::Override, "Global shortcuts", "Take over Windows' snipping keys · edit in Shortcuts", cfg.override_keys),
+                    (Hit::Autostart, "Start with Windows", "Waits quietly in the system tray", self.autostart),
+                ];
+                for (i, (hit, label, sub, on)) in rows2.iter().enumerate() {
+                    let y = sy + i as f32 * 52.0;
+                    g.text(label, lx + 16.0, y + 9.0, 280.0, 18.0, 13.5, p.text, 0);
+                    g.text(sub, lx + 16.0, y + 28.0, 280.0, 16.0, 11.0, p.text3, 0);
+                    toggle(&g, lx + lw - 60.0, y + 14.0, *on);
+                    if i == 0 {
+                        g.line(lx + 16.0, y + 52.0, lx + lw - 16.0, y + 52.0, p.divider, 1.0);
+                    }
+                    items.push((*hit, [lx, y, lw, 52.0]));
+                }
+
+                // ---- right column: tabs ----
+                let rx = 402.0;
+                let rwid = W - rx - 22.0;
+                let tabs = [("History", Hit::Tab(0)), ("Shortcuts", Hit::Tab(1)), ("Recording", Hit::Tab(2)), ("Theme", Hit::Tab(3))];
+                segmented(&g, &mut items, rx, 80.0, rwid, 26.0, &tabs, self.tab as usize, hv);
+                let py = 114.0;
+                let ph = 386.0;
+                card(&g, rx, py, rwid, ph);
+                match self.tab {
+                    1 => self.paint_keys(&g, &mut items, rx, py, rwid, ph),
+                    2 => self.paint_recording(&g, &mut items, rx, py, rwid),
+                    3 => self.paint_theme(&g, &mut items, rx, py, rwid),
+                    _ => self.paint_history(&g, &mut items, rx, py, rwid, ph),
+                }
             }
 
-            // ---- right column: tabs ----
-            let rx = 402.0;
-            let rwid = W - rx - 22.0;
-            let tabs = [("History", Hit::Tab(0)), ("Shortcuts", Hit::Tab(1)), ("Recording", Hit::Tab(2)), ("Theme", Hit::Tab(3))];
-            segmented(&g, &mut items, rx, 80.0, rwid, 26.0, &tabs, self.tab as usize, hv);
-            let py = 114.0;
-            let ph = 386.0;
-            card(&g, rx, py, rwid, ph);
-            match self.tab {
-                1 => self.paint_keys(&g, &mut items, rx, py, rwid, ph),
-                2 => self.paint_recording(&g, &mut items, rx, py, rwid),
-                3 => self.paint_theme(&g, &mut items, rx, py, rwid),
-                _ => self.paint_history(&g, &mut items, rx, py, rwid, ph),
+            if self.confirm.is_none() {
+                if let Some((t, r)) = hv.and_then(|h| Some((tip(h, self.page)?, items.iter().find(|(i, _)| *i == h)?.1))) {
+                    tooltip(&g, t, r);
+                }
             }
-
-            // footer
-            let un = [lx, H - 30.0, 130.0, 20.0];
-            g.text("Uninstall Aperture", un[0], un[1], un[2], un[3], 11.5, if hv == Some(Hit::Uninstall) { 0xFFE0453A } else { p.text3 }, 0);
-            items.push((Hit::Uninstall, un));
 
             // "use a single key?" confirmation on top of everything
             if let Some((_, _, b, never)) = self.confirm {
@@ -783,7 +946,8 @@ impl Settings {
             let r = crate::media::primary_rect();
             let (w, h) = crate::media::scaled_size((r.right - r.left).max(1) as u32, (r.bottom - r.top).max(1) as u32, cfg.replay_res);
             let mb = crate::media::bitrate(w, h, cfg.replay_fps) as u64 * (cfg.replay_secs as u64 + 8) / 8 / 1_000_000;
-            format!("Keeps the last {} · ~{mb} MB of disk", config::fmt_secs(cfg.replay_secs))
+            // variable bitrate: this is the most it can take (a busy screen); a still one takes far less
+            format!("Keeps the last {} · up to {mb} MB of disk", config::fmt_secs(cfg.replay_secs))
         } else {
             format!("Keeps the last {} ready to save", config::fmt_secs(cfg.replay_secs))
         };
@@ -856,6 +1020,231 @@ impl Settings {
         );
     }
 
+    /// Advanced settings: the capture toolbar (order, which tools) and its colors.
+    fn paint_advanced(&self, g: &Gfx, items: &mut Vec<(Hit, [f32; 4])>) {
+        let cfg = &app().cfg;
+        let p = pal();
+        let hv = self.hover;
+
+        // ---- left: capture toolbar
+        let (lx, lw) = (22.0, 360.0);
+        section(g, lx, 86.0, "CAPTURE TOOLBAR");
+        link(g, items, "Reset", lx + lw - 4.0, 86.0, Hit::ResetBar, hv);
+        let cy = 104.0;
+        card(g, lx, cy, lw, 396.0);
+        const RH: f32 = 26.0;
+        let n = cfg.bar.len();
+        let fade = (p.card & 0x00FF_FFFF) | 0xA800_0000;
+        for (i, &id) in cfg.bar.iter().enumerate() {
+            let y = cy + 6.0 + i as f32 * RH;
+            let on = cfg.tool_on(id);
+            let row = [lx + 6.0, y, lw - 12.0 - 66.0, RH];
+            if id < config::BAR_TOOLS {
+                let h = hv == Some(Hit::BarTool(id));
+                if h {
+                    g.fill(&Path::rrect(row[0], row[1] + 1.0, row[2], row[3] - 2.0, 7.0), p.hover);
+                }
+                checkbox(g, lx + 14.0, y + 4.0, on, h);
+                items.push((Hit::BarTool(id), row));
+            } else {
+                g.text("always shown", lx + 190.0, y, 96.0, RH, 10.5, p.text3, RIGHT);
+            }
+            icons::draw(g, bar_icon(id), lx + 44.0, y + 3.0, 20.0);
+            if !on {
+                g.rect(lx + 43.0, y + 2.0, 22.0, 22.0, fade);
+            }
+            g.text(config::BAR_NAMES[id as usize], lx + 74.0, y, 140.0, RH, 12.5, if on { p.text } else { p.text3 }, if on { SEMI } else { 0 });
+            // move earlier / later
+            for (k, up) in [(0, true), (1, false)] {
+                let r = [lx + lw - 14.0 - 52.0 + k as f32 * 28.0, y + 3.0, 24.0, 20.0];
+                let can = if up { i > 0 } else { i + 1 < n };
+                let hit = if up { Hit::BarUp(i) } else { Hit::BarDown(i) };
+                let rr = Path::rrect(r[0], r[1], r[2], r[3], 6.0);
+                if can {
+                    g.fill_v(&rr, r[1], r[1] + r[3], p.btn0, if hv == Some(hit) { p.btn_hover1 } else { p.btn1 });
+                    g.stroke(&rr, p.btn_line, 1.0);
+                    items.push((hit, r));
+                }
+                chevron(g, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, up, if can { p.btn_text } else { p.divider });
+            }
+            // a separator in the toolbar shows up as a line here
+            if i + 1 < n && config::bar_group(id) != config::bar_group(cfg.bar[i + 1]) {
+                g.line(lx + 14.0, y + RH, lx + lw - 14.0, y + RH, p.divider, 1.0);
+            }
+        }
+
+        // live preview of the toolbar
+        let py = cy + 6.0 + n as f32 * RH + 4.0;
+        let shown: Vec<u8> = cfg.bar.iter().copied().filter(|id| cfg.tool_on(*id)).collect();
+        let (bs, gap, sep, pad) = (22.0, 2.0, 9.0, 6.0);
+        let seps = shown.windows(2).filter(|w| config::bar_group(w[0]) != config::bar_group(w[1])).count() as f32;
+        let bw = pad * 2.0 + shown.len() as f32 * bs + seps * sep + (shown.len() as f32 + seps - 1.0).max(0.0) * gap;
+        let bh = bs + pad * 2.0;
+        let (bx, by) = (lx + (lw - bw) / 2.0, py + (cy + 396.0 - py - bh) / 2.0);
+        let bar = Path::rrect(bx, by, bw, bh, bh / 2.0);
+        g.fill(&Path::rrect(bx, by + 1.5, bw, bh, bh / 2.0), 0x18000000);
+        g.fill_v(&bar, by, by + bh, p.bar0, p.bar1);
+        g.stroke(&bar, p.bar_line, 1.0);
+        let mut x = bx + pad;
+        for (k, &id) in shown.iter().enumerate() {
+            if k > 0 && config::bar_group(shown[k - 1]) != config::bar_group(id) {
+                let mx = x + sep / 2.0 - 0.5;
+                g.line(mx, by + 9.0, mx, by + bh - 9.0, p.sep_a, 1.0);
+                g.line(mx + 1.0, by + 9.0, mx + 1.0, by + bh - 9.0, p.sep_b, 1.0);
+                x += sep + gap;
+            }
+            icons::draw(g, bar_icon(id), x + 2.0, by + pad + 2.0, bs - 4.0);
+            x += bs + gap;
+        }
+
+        // footer
+        let un = [lx, H - 30.0, 130.0, 20.0];
+        g.text("Uninstall Aperture", un[0], un[1], un[2], un[3], 11.5, if hv == Some(Hit::Uninstall) { 0xFFE0453A } else { p.text3 }, 0);
+        items.push((Hit::Uninstall, un));
+
+        // ---- right: color presets
+        let rx = 402.0;
+        let rwid = W - rx - 22.0;
+        section(g, rx, 86.0, "COLOR PRESETS");
+        link(g, items, "Reset", rx + rwid - 4.0, 86.0, Hit::ResetColors, hv);
+        card(g, rx, cy, rwid, 298.0);
+        let cell = (rwid - 28.0) / 6.0;
+        for (i, &c) in cfg.palette.iter().enumerate() {
+            let (cx, sy) = (rx + 14.0 + cell * (i as f32 + 0.5), cy + 30.0);
+            let sel = i == self.swatch;
+            if sel {
+                g.stroke(&Path::circle(cx, sy, 19.5), 0xFF2D7FF9, 2.4);
+            } else if hv == Some(Hit::Swatch(i)) {
+                g.stroke(&Path::circle(cx, sy, 19.5), p.btn_line, 1.6);
+            }
+            g.fill(&Path::circle(cx, sy + 1.0, 15.0), 0x30000000);
+            let dot = Path::circle(cx, sy, 15.0);
+            g.fill(&dot, c);
+            g.stroke(&dot, if p.dark { 0x50FFFFFF } else { 0x38000000 }, 1.0);
+            g.fill(&Path::ellipse(cx - 9.0, sy - 12.0, 18.0, 8.0), 0x38FFFFFF);
+            items.push((Hit::Swatch(i), [cx - 21.0, sy - 21.0, 42.0, 42.0]));
+        }
+
+        let cur = cfg.palette[self.swatch];
+        let (h, sat, val) = self.hsv;
+        // saturation / value square
+        let sq = [rx + 14.0, cy + 62.0, rwid - 28.0 - 32.0, 96.0];
+        let sqp = Path::rrect(sq[0], sq[1], sq[2], sq[3], 8.0);
+        g.clip(&sqp);
+        g.rect(sq[0], sq[1], sq[2], sq[3], from_hsv(h, 1.0, 1.0));
+        g.fill_lin(&Path::rect(sq[0], sq[1], sq[2], sq[3]), (sq[0] - 1.0, 0.0), (sq[0] + sq[2] + 1.0, 0.0), 0xFFFFFFFF, 0x00FFFFFF);
+        g.fill_lin(&Path::rect(sq[0], sq[1], sq[2], sq[3]), (0.0, sq[1] - 1.0), (0.0, sq[1] + sq[3] + 1.0), 0x00000000, 0xFF000000);
+        g.unclip();
+        g.stroke(&sqp, p.card_line, 1.0);
+        let (mx, my) = (sq[0] + sat * sq[2], sq[1] + (1.0 - val) * sq[3]);
+        g.stroke(&Path::circle(mx, my, 7.0), 0x90000000, 3.2);
+        g.stroke(&Path::circle(mx, my, 7.0), 0xFFFFFFFF, 2.0);
+        items.push((Hit::Sv, sq));
+        // hue strip
+        let hu = [rx + rwid - 14.0 - 22.0, sq[1], 22.0, sq[3]];
+        let hup = Path::rrect(hu[0], hu[1], hu[2], hu[3], 8.0);
+        g.clip(&hup);
+        for k in 0..6 {
+            let seg = hu[3] / 6.0;
+            let y0 = hu[1] + k as f32 * seg;
+            g.fill_lin(&Path::rect(hu[0], y0, hu[2], seg + 0.6), (0.0, y0 - 0.3), (0.0, y0 + seg + 0.3), from_hsv(k as f32 * 60.0, 1.0, 1.0), from_hsv((k + 1) as f32 * 60.0, 1.0, 1.0));
+        }
+        g.unclip();
+        g.stroke(&hup, p.card_line, 1.0);
+        let hy = hu[1] + h / 360.0 * hu[3];
+        let knob = Path::rrect(hu[0] - 3.0, hy - 3.5, hu[2] + 6.0, 7.0, 3.5);
+        g.fill(&knob, 0xFFFFFFFF);
+        g.stroke(&knob, 0x90000000, 1.2);
+        items.push((Hit::Hue, hu));
+
+        // R, G, B sliders
+        let mut y = sq[1] + sq[3] + 6.0;
+        for (k, name) in ["R", "G", "B"].iter().enumerate() {
+            let shift = 16 - k as u32 * 8;
+            let v = (cur >> shift) & 255;
+            g.text(name, rx + 16.0, y, 20.0, 28.0, 12.0, p.text2, SEMI);
+            let tr = [rx + 40.0, y + 9.0, rwid - 40.0 - 14.0 - 48.0, 10.0];
+            let track = Path::rrect(tr[0], tr[1], tr[2], tr[3], 5.0);
+            let lo = (cur & !(255 << shift)) | 0xFF00_0000;
+            g.fill_lin(&track, (tr[0] - 1.0, 0.0), (tr[0] + tr[2] + 1.0, 0.0), lo, lo | (255 << shift));
+            g.stroke(&track, p.card_line, 1.0);
+            let kx = tr[0] + v as f32 / 255.0 * tr[2];
+            let kn = Path::circle(kx, tr[1] + 5.0, 8.0);
+            g.fill(&Path::circle(kx, tr[1] + 6.0, 8.0), 0x30000000);
+            g.fill_v(&kn, tr[1] - 3.0, tr[1] + 13.0, 0xFFFFFFFF, p.knob1);
+            g.stroke(&kn, if hv == Some(Hit::Chan(k as u8)) || self.drag == Some(Hit::Chan(k as u8)) { 0xFF2D7FF9 } else { 0x40000000 }, 1.0);
+            g.text(&v.to_string(), rx + rwid - 14.0 - 40.0, y, 40.0, 28.0, 12.0, p.text, SEMI | RIGHT);
+            items.push((Hit::Chan(k as u8), [tr[0], y, tr[2], 28.0]));
+            y += 28.0;
+        }
+
+        // hex value + preview
+        y += 2.0;
+        let pv = Path::rrect(rx + 14.0, y, 58.0, 28.0, 7.0);
+        g.fill(&pv, cur);
+        g.stroke(&pv, if p.dark { 0x50FFFFFF } else { 0x38000000 }, 1.0);
+        let hx = [rx + 80.0, y, 92.0, 28.0];
+        let e = self.edit.as_ref().filter(|e| e.field == Field::Hex);
+        if e.is_none() && hv != Some(Hit::HexEdit) {
+            g.stroke(&Path::rrect(hx[0], hx[1], hx[2], hx[3], 7.0), p.divider, 1.0);
+        }
+        text_field(g, hx, &config::hex(cur), e, hv == Some(Hit::HexEdit));
+        items.push((Hit::HexEdit, hx));
+        g.text(&format!("Color {} of 6", self.swatch + 1), rx + 180.0, y, rwid - 194.0, 28.0, 11.5, p.text3, RIGHT);
+
+        // ---- right, below: blur & black bar
+        let sy = cy + 298.0 + 14.0;
+        section(g, rx, sy, "BLUR & BLACK BAR");
+        let ry = sy + 18.0;
+        let rh = 500.0 - ry;
+        card(g, rx, ry, rwid, rh);
+        if hv == Some(Hit::RedactTop) {
+            g.fill(&Path::rrect(rx + 1.0, ry + 1.0, rwid - 2.0, rh - 2.0, 13.0), p.hover);
+        }
+        g.text("Cover everything drawn before", rx + 16.0, ry + 10.0, rwid - 90.0, 18.0, 13.0, p.text, 0);
+        let sub = if cfg.redact_top { "Hides arrows, text and images under them too" } else { "Off: arrows, text and images stay on top" };
+        g.text(sub, rx + 16.0, ry + 30.0, rwid - 90.0, 16.0, 10.5, p.text3, 0);
+        toggle(g, rx + rwid - 60.0, ry + (rh - 24.0) / 2.0, cfg.redact_top);
+        items.push((Hit::RedactTop, [rx, ry, rwid, rh]));
+    }
+
+    /// The preset being edited, set to `c`. Hue (and saturation) are kept where
+    /// the color can't say them, e.g. dragging a grey or black.
+    fn set_color(&mut self, c: u32) {
+        app().cfg.palette[self.swatch] = c;
+        let (h, s, v) = to_hsv(c);
+        let (oh, os, _) = self.hsv;
+        self.hsv = if v <= 0.0 { (oh, os, 0.0) } else if s <= 0.0 { (oh, 0.0, v) } else { (h, s, v) };
+    }
+
+    /// Drags the color square, hue strip or an R/G/B slider to (x, y).
+    unsafe fn drag_to(&mut self, x: f32, y: f32) {
+        let Some(hit) = self.drag else { return };
+        let Some(&(_, r)) = self.items.iter().find(|(i, _)| *i == hit) else { return };
+        let fx = ((x - r[0]) / r[2]).clamp(0.0, 1.0);
+        let fy = ((y - r[1]) / r[3]).clamp(0.0, 1.0);
+        let cfg = &mut app().cfg;
+        match hit {
+            Hit::Sv => {
+                self.hsv.1 = fx;
+                self.hsv.2 = 1.0 - fy;
+                cfg.palette[self.swatch] = from_hsv(self.hsv.0, self.hsv.1, self.hsv.2);
+            }
+            Hit::Hue => {
+                self.hsv.0 = fy * 360.0;
+                cfg.palette[self.swatch] = from_hsv(self.hsv.0, self.hsv.1, self.hsv.2);
+            }
+            Hit::Chan(k) => {
+                let shift = 16 - k as u32 * 8;
+                let v = (fx * 255.0).round() as u32;
+                let c = (cfg.palette[self.swatch] & !(255 << shift)) | (v << shift);
+                self.set_color(c);
+            }
+            _ => return,
+        }
+        InvalidateRect(self.hwnd, null(), 0);
+    }
+
     /// Apply (or, if it doesn't parse, drop) the number being typed.
     unsafe fn commit_edit(&mut self) {
         let Some(e) = self.edit.take() else { return };
@@ -864,6 +1253,11 @@ impl Settings {
             Field::Clip => {
                 if let Some(v) = config::parse_secs(&e.text) {
                     set_clip(v.clamp(config::CLIP_MIN, config::CLIP_MAX));
+                }
+            }
+            Field::Hex => {
+                if let Some(c) = config::parse_hex(&e.text) {
+                    self.set_color(c);
                 }
             }
             Field::RecFps | Field::ReplayFps => {
@@ -895,6 +1289,7 @@ impl Settings {
                 let ok = match e.field {
                     Field::Clip => c.is_ascii_digit() || matches!(c, ':' | '.' | ' ' | 'm' | 'M' | 's' | 'S' | 'i' | 'n' | 'e' | 'c'),
                     Field::RecFps | Field::ReplayFps => c.is_ascii_digit() || c == '.',
+                    Field::Hex => c.is_ascii_hexdigit() || c == '#',
                 };
                 if !ok {
                     return;
@@ -904,7 +1299,7 @@ impl Settings {
                     e.fresh = false;
                 }
                 if e.text.chars().count() < 8 {
-                    e.text.push(c);
+                    e.text.push(if e.field == Field::Hex { c.to_ascii_uppercase() } else { c });
                 }
             }
         }
@@ -918,13 +1313,39 @@ impl Settings {
         let editing = self.edit.as_ref().map(|e| e.field);
         let own = matches!(
             (editing, hit),
-            (Some(Field::Clip), Hit::ClipEdit) | (Some(Field::RecFps), Hit::RecFpsEdit) | (Some(Field::ReplayFps), Hit::ReplayFpsEdit)
+            (Some(Field::Clip), Hit::ClipEdit) | (Some(Field::RecFps), Hit::RecFpsEdit) | (Some(Field::ReplayFps), Hit::ReplayFpsEdit) | (Some(Field::Hex), Hit::HexEdit)
         );
         if !own {
             self.commit_edit();
         }
         match hit {
             Hit::Tab(t) => self.tab = t,
+            Hit::Gear => self.page = 1 - self.page,
+            Hit::Back => self.page = 0,
+            Hit::BarUp(i) if i > 0 => a.cfg.bar.swap(i, i - 1),
+            Hit::BarDown(i) if i + 1 < a.cfg.bar.len() => a.cfg.bar.swap(i, i + 1),
+            Hit::BarUp(_) | Hit::BarDown(_) => {}
+            Hit::BarTool(id) => a.cfg.tools_off ^= 1 << id,
+            Hit::ResetBar => {
+                a.cfg.bar = config::default_bar();
+                a.cfg.tools_off = 0;
+            }
+            Hit::Swatch(i) => {
+                self.swatch = i;
+                self.hsv = to_hsv(a.cfg.palette[i]);
+            }
+            Hit::HexEdit => {
+                if !own {
+                    self.edit = Some(Edit { field: Field::Hex, text: config::hex(a.cfg.palette[self.swatch]), fresh: true });
+                }
+            }
+            Hit::RedactTop => a.cfg.redact_top = !a.cfg.redact_top,
+            Hit::ResetColors => {
+                a.cfg.palette = config::DEFAULT_PALETTE;
+                self.hsv = to_hsv(a.cfg.palette[self.swatch]);
+            }
+            // dragged (WM_LBUTTONDOWN / WM_MOUSEMOVE), not clicked
+            Hit::Sv | Hit::Hue | Hit::Chan(_) => {}
             Hit::Bind(i, s) => {
                 if was != Some((i, s)) {
                     self.recording = Some((i, s));
@@ -1070,49 +1491,8 @@ unsafe fn set_fps(replay: bool, f: u32) {
     }
 }
 
-type FnU32 = unsafe extern "system" fn(*mut c_void, u32) -> i32;
-
 unsafe fn pick_folder(owner: HWND, start: &str, title: &str) -> Option<String> {
-    let clsid = GUID::from_u128(0xDC1C5A9C_E88A_4DDE_A5A1_60F82A20AEF7);
-    let iid = GUID::from_u128(0xD57C7288_D4AD_4768_BE02_9D969532D960);
-    let iid_item = GUID::from_u128(0x43826D1E_E718_42EE_BC55_A1E261C37BFE);
-    let mut dlg: *mut c_void = null_mut();
-    if CoCreateInstance(&clsid, null_mut(), CLSCTX_INPROC_SERVER, &iid, &mut dlg) < 0 || dlg.is_null() {
-        return None;
-    }
-    let vt = *(dlg as *const *const usize);
-    let show: unsafe extern "system" fn(*mut c_void, HWND) -> i32 = std::mem::transmute(*vt.add(3));
-    let set_options: FnU32 = std::mem::transmute(*vt.add(9));
-    let get_options: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32 = std::mem::transmute(*vt.add(10));
-    let set_folder: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 = std::mem::transmute(*vt.add(12));
-    let set_title: unsafe extern "system" fn(*mut c_void, *const u16) -> i32 = std::mem::transmute(*vt.add(17));
-    let get_result: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32 = std::mem::transmute(*vt.add(20));
-    let mut o = 0u32;
-    get_options(dlg, &mut o);
-    set_options(dlg, o | 0x20 | 0x40); // FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM
-    set_title(dlg, wz(title).as_ptr());
-    let _ = std::fs::create_dir_all(start);
-    let mut si: *mut c_void = null_mut();
-    if SHCreateItemFromParsingName(wz(start).as_ptr(), null_mut(), &iid_item, &mut si) >= 0 && !si.is_null() {
-        set_folder(dlg, si);
-        com_release(si);
-    }
-    let mut out = None;
-    if show(dlg, owner) >= 0 {
-        let mut item: *mut c_void = null_mut();
-        if get_result(dlg, &mut item) >= 0 && !item.is_null() {
-            let ivt = *(item as *const *const usize);
-            let get_name: unsafe extern "system" fn(*mut c_void, u32, *mut *mut u16) -> i32 = std::mem::transmute(*ivt.add(5));
-            let mut p: *mut u16 = null_mut();
-            if get_name(item, 0x8005_8000, &mut p) >= 0 && !p.is_null() {
-                out = Some(from_wide(p));
-                CoTaskMemFree(p as *const c_void);
-            }
-            com_release(item);
-        }
-    }
-    com_release(dlg);
-    out
+    file_dialog(owner, start, title, None)
 }
 
 unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1141,6 +1521,27 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             ScreenToClient(h, &mut pt);
             let (x, y) = (pt.x as f32 / s, pt.y as f32 / s);
             if y < 76.0 && st.hit(x, y).is_none() { HTCAPTION as isize } else { HTCLIENT as isize }
+        }
+        WM_MOUSEMOVE if st.drag.is_some() => {
+            let (x, y) = lparam_xy(lp);
+            st.drag_to(x as f32 / s, y as f32 / s);
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = lparam_xy(lp);
+            if let Some(hit @ (Hit::Sv | Hit::Hue | Hit::Chan(_))) = st.hit(x as f32 / s, y as f32 / s) {
+                st.commit_edit();
+                st.drag = Some(hit);
+                SetCapture(h);
+                st.drag_to(x as f32 / s, y as f32 / s);
+            }
+            0
+        }
+        WM_CAPTURECHANGED if st.drag.is_some() => {
+            st.drag = None;
+            app().cfg.save();
+            InvalidateRect(h, null(), 0);
+            0
         }
         WM_MOUSEMOVE => {
             if !st.tracking {
@@ -1174,6 +1575,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             DefWindowProcW(h, m, wp, lp)
         }
         WM_LBUTTONUP => {
+            if st.drag.is_some() {
+                ReleaseCapture(); // WM_CAPTURECHANGED saves the color
+                return 0;
+            }
             let (x, y) = lparam_xy(lp);
             if let Some(hit) = st.hit(x as f32 / s, y as f32 / s) {
                 st.click(hit);
@@ -1202,6 +1607,9 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             if wp == 0x1B {
                 if st.confirm.take().is_some() {
                     InvalidateRect(h, null(), 0); // Esc answers the question, not the window
+                } else if st.page == 1 {
+                    st.page = 0; // and leaves Advanced settings before closing
+                    InvalidateRect(h, null(), 0);
                 } else {
                     DestroyWindow(h);
                 }
@@ -1231,6 +1639,9 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_DESTROY => {
             st.edit = None;
+            if st.drag.take().is_some() {
+                app().cfg.save();
+            }
             st.stop_recording();
             st.hwnd = null_mut();
             st.thumbs.clear();

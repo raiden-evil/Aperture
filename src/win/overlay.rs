@@ -1,10 +1,14 @@
 //! Fullscreen capture overlay: region / freeform (lasso) / full-screen selection
-//! plus the annotation toolbar (text, blur, black bar, arrow, line).
+//! plus the annotation toolbar (text, blur, black bar, arrow, line, circle, pencil,
+//! and images added from a file, which can be moved, resized and removed until placed).
+//! The toolbar's order, which tools it shows and its colors come from Advanced settings.
 use crate::app::{self, Out};
+use crate::config;
 use crate::gfx::*;
 use crate::icons::{self, Icon};
 use crate::util::*;
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -69,12 +73,53 @@ enum Tool {
     Censor,
     Arrow,
     Line,
+    Circle,
     Pen,
+}
+
+impl Tool {
+    /// The tool's id in `config::BAR_KEYS`.
+    fn id(self) -> u8 {
+        match self {
+            Tool::Text => 0,
+            Tool::Blur => 1,
+            Tool::Censor => 2,
+            Tool::Arrow => 3,
+            Tool::Line => 4,
+            Tool::Circle => 5,
+            Tool::Pen => 6,
+            Tool::None => u8::MAX,
+        }
+    }
+}
+
+/// A toolbar button from its id in `config::BAR_KEYS`.
+fn bar_btn(id: u8) -> Btn {
+    match id {
+        0 => Btn::Tool(Tool::Text),
+        1 => Btn::Tool(Tool::Blur),
+        2 => Btn::Tool(Tool::Censor),
+        3 => Btn::Tool(Tool::Arrow),
+        4 => Btn::Tool(Tool::Line),
+        5 => Btn::Tool(Tool::Circle),
+        6 => Btn::Tool(Tool::Pen),
+        config::BAR_IMAGE => Btn::Image,
+        config::BAR_COLOR => Btn::Color,
+        config::BAR_UNDO => Btn::Undo,
+        config::BAR_SAVE => Btn::Save,
+        config::BAR_COPY => Btn::Copy,
+        _ => Btn::Close,
+    }
+}
+
+fn palette() -> &'static [u32; 6] {
+    &app::app().cfg.palette
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Btn {
     Mode(Mode),
     Tool(Tool),
+    Image,
     Color,
     Undo,
     Save,
@@ -86,11 +131,26 @@ enum Btn {
 #[derive(Clone)]
 enum Ann {
     Line { a: (f32, f32), b: (f32, f32), c: u32, w: f32, arrow: bool },
+    /// ellipse inside the box from corner `a` to corner `b`
+    Ellipse { a: (f32, f32), b: (f32, f32), c: u32, w: f32 },
     Stroke { pts: Vec<(f32, f32)>, c: u32, w: f32 },
     /// area and strength (1.0 = normal)
     Blur(RECT, f32),
     Censor(RECT),
     Text { x: f32, y: f32, s: String, c: u32, size: f32 },
+    /// a picture from a file, drawn into the box [x, y, w, h]
+    Image(Rc<Picture>, [f32; 4]),
+}
+
+/// An image file's pixels and the GDI+ bitmap drawing from them.
+struct Picture {
+    img: Img,
+    bmp: *mut windows_sys::Win32::Graphics::GdiPlus::GpBitmap,
+}
+impl Drop for Picture {
+    fn drop(&mut self) {
+        unsafe { dispose(self.bmp) };
+    }
 }
 #[derive(PartialEq, Clone, Copy)]
 enum Drag {
@@ -99,6 +159,8 @@ enum Drag {
     Ann,
     /// resizing the selection; edge mask: 1 left, 2 top, 4 right, 8 bottom
     Resize(u8),
+    /// moving (0) or resizing (edge mask) the image being placed
+    Pic(u8),
 }
 struct TextEdit {
     x: f32,
@@ -106,7 +168,6 @@ struct TextEdit {
     s: String,
 }
 
-const PALETTE: [u32; 6] = [0xFFFF3B30, 0xFFFFCC00, 0xFF34C759, 0xFF0A84FF, 0xFFFFFFFF, 0xFF111111];
 
 pub struct Overlay {
     pub hwnd: HWND,
@@ -149,6 +210,9 @@ pub struct Overlay {
     wheel: i32,
     /// short-lived label by the cursor ("Thickness 6")
     hint: Option<String>,
+    /// the image being placed (still movable), and its box when a drag began
+    pic: Option<(Rc<Picture>, [f32; 4])>,
+    pic_from: [f32; 4],
 }
 
 pub static OV: G<Overlay> = G::new();
@@ -204,6 +268,8 @@ pub unsafe fn init(hinst: HINSTANCE) {
         blur_k: 1.0,
         wheel: 0,
         hint: None,
+        pic: None,
+        pic_from: [0.0; 4],
     });
 }
 
@@ -294,7 +360,9 @@ fn tip(b: Btn) -> &'static str {
         Btn::Tool(Tool::Censor) => "Black bar   X",
         Btn::Tool(Tool::Arrow) => "Arrow   A   ·   scroll for thickness",
         Btn::Tool(Tool::Line) => "Line   L   ·   scroll for thickness",
+        Btn::Tool(Tool::Circle) => "Circle   O   ·   Shift for a perfect circle   ·   scroll for thickness",
         Btn::Tool(Tool::Pen) => "Pencil   P   ·   scroll for thickness",
+        Btn::Image => "Add image   I   ·   drag to move, corners to resize, Delete to remove",
         Btn::Color => "Color   C",
         Btn::Undo => "Undo   Ctrl+Z",
         Btn::Save => "Save to folder   Ctrl+S",
@@ -335,6 +403,7 @@ impl Overlay {
         self.anns.clear();
         self.pending = None;
         self.text = None;
+        self.pic = None;
         self.tool = Tool::None;
         self.hover = None;
         let c = cursor();
@@ -364,6 +433,7 @@ impl Overlay {
         self.lasso = Vec::new();
         self.layer = Vec::new();
         self.anns.clear();
+        self.pic = None;
     }
 
     unsafe fn set_monitor(&mut self, sx: i32, sy: i32) {
@@ -400,6 +470,7 @@ impl Overlay {
         self.anns.clear();
         self.pending = None;
         self.text = None;
+        self.pic = None;
         self.lasso.clear();
         if self.mode == Mode::Full {
             self.mode = Mode::Region;
@@ -452,6 +523,7 @@ impl Overlay {
         }
         let mut used = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         let bmp = bitmap_over(self.w, self.h, self.layer.as_mut_ptr(), PF_PARGB);
+        let over_all = app::app().cfg.redact_top;
         {
             let mut g: Option<Gfx> = None;
             for a in self.anns.iter().chain(self.pending.iter()) {
@@ -461,6 +533,22 @@ impl Overlay {
                         let rr = inter(rc, &bound);
                         if rw(&rr) <= 0 || rh(&rr) <= 0 {
                             continue;
+                        }
+                        if over_all && rw(&used) > 0 {
+                            // cover what was drawn before: bake that part of the
+                            // annotation layer into the picture first, then blur
+                            // or black it out together (later drawings stay on top)
+                            if let Some(gg) = &g {
+                                GdipFlush(gg.0, 1);
+                            }
+                            let m = inter(&rr, &used);
+                            if rw(&m) > 0 && rh(&m) > 0 {
+                                crate::img::blend_over(wp, &self.layer, stride, m.left, m.top, m.right, m.bottom);
+                                for y in m.top..m.bottom {
+                                    let o = y as usize * stride;
+                                    self.layer[o + m.left as usize..o + m.right as usize].fill(0);
+                                }
+                            }
                         }
                         if let Ann::Blur(_, k) = a {
                             let rad = (((rw(&rr).min(rh(&rr)) / 5).clamp(4, 14) as f32 * self.s.max(1.0) * k) as usize).clamp(1, 120);
@@ -489,6 +577,18 @@ impl Overlay {
                                 }
                                 let p = pad(*w);
                                 RECT { left: a.0.min(b.0) as i32 - p, top: a.1.min(b.1) as i32 - p, right: a.0.max(b.0) as i32 + p, bottom: a.1.max(b.1) as i32 + p }
+                            }
+                            Ann::Ellipse { a, b, c, w } => {
+                                let (x, y) = (a.0.min(b.0), a.1.min(b.1));
+                                let (ew, eh) = ((a.0 - b.0).abs().max(0.5), (a.1 - b.1).abs().max(0.5));
+                                gg.stroke(&Path::ellipse(x + 1.0, y + 1.5, ew, eh), 0x50000000, *w);
+                                gg.stroke(&Path::ellipse(x, y, ew, eh), *c, *w);
+                                let p = pad(*w);
+                                RECT { left: x as i32 - p, top: y as i32 - p, right: (x + ew) as i32 + p, bottom: (y + eh) as i32 + p }
+                            }
+                            Ann::Image(pic, r) => {
+                                gg.image_src(pic.bmp, (r[0], r[1], r[2], r[3]), (0.0, 0.0, pic.img.w as f32, pic.img.h as f32));
+                                RECT { left: r[0].floor() as i32 - 1, top: r[1].floor() as i32 - 1, right: (r[0] + r[2]).ceil() as i32 + 1, bottom: (r[1] + r[3]).ceil() as i32 + 1 }
                             }
                             Ann::Stroke { pts, c, w } => {
                                 let mut p = pts.clone();
@@ -529,21 +629,19 @@ impl Overlay {
     unsafe fn layout(&mut self) {
         let s = self.s;
         let items: Vec<Btn> = if self.editing {
-            vec![
-                Btn::Tool(Tool::Text),
-                Btn::Tool(Tool::Blur),
-                Btn::Tool(Tool::Censor),
-                Btn::Tool(Tool::Arrow),
-                Btn::Tool(Tool::Line),
-                Btn::Tool(Tool::Pen),
-                Btn::Sep,
-                Btn::Color,
-                Btn::Undo,
-                Btn::Sep,
-                Btn::Save,
-                Btn::Copy,
-                Btn::Close,
-            ]
+            // the order and tools chosen in Advanced settings, a separator between groups
+            let cfg = &app::app().cfg;
+            let mut v = Vec::new();
+            let mut last = None;
+            for &id in cfg.bar.iter().filter(|id| cfg.tool_on(**id)) {
+                let grp = config::bar_group(id);
+                if last.is_some_and(|l| l != grp) {
+                    v.push(Btn::Sep);
+                }
+                last = Some(grp);
+                v.push(bar_btn(id));
+            }
+            v
         } else {
             vec![Btn::Mode(Mode::Region), Btn::Mode(Mode::Free), Btn::Mode(Mode::Full), Btn::Sep, Btn::Record, Btn::Sep, Btn::Close]
         };
@@ -743,7 +841,7 @@ impl Overlay {
         // in-progress text + caret
         if let Some(t) = &self.text {
             let size = 26.0 * s;
-            let c = PALETTE[self.color];
+            let c = palette()[self.color];
             draw_text_ann(&g, t.x, t.y, &t.s, c, size);
             // caret at the end of the last line (Shift+Enter starts a new one)
             let lines = t.s.split('\n').count() as f32;
@@ -752,6 +850,23 @@ impl Overlay {
             let tw = if last.is_empty() { 0.0 } else { g.measure_at(last, size, SEMI).0 };
             let ty = t.y + (lines - 1.0) * lh;
             g.line(t.x + tw + 2.0, ty + 2.0, t.x + tw + 2.0, ty + lh, c, 2.0 * s);
+        }
+
+        // the image being placed, with its resize handles
+        if let Some((pic, r)) = &self.pic {
+            let b = self.edit_bounds();
+            g.clip_rect(b.left as f32, b.top as f32, rw(&b) as f32, rh(&b) as f32);
+            g.image_src(pic.bmp, (r[0], r[1], r[2], r[3]), (0.0, 0.0, pic.img.w as f32, pic.img.h as f32));
+            g.unclip();
+            let frame = Path::rect(r[0], r[1], r[2], r[3]);
+            g.stroke(&frame, 0x70000000, 3.0 * s);
+            g.stroke(&frame, 0xFF2D7FF9, 1.4 * s);
+            let hs = 8.0 * s;
+            for (hx, hy) in Self::pic_handles(r) {
+                let k = Path::rrect(hx - hs / 2.0, hy - hs / 2.0, hs, hs, 2.0 * s);
+                g.fill(&k, 0xFFFFFFFF);
+                g.stroke(&k, 0xFF2D7FF9, 1.2 * s);
+            }
         }
 
         // what the scroll wheel just changed
@@ -802,7 +917,8 @@ impl Overlay {
             }
             let active = matches!(btn, Btn::Tool(t) if *t == self.tool && self.tool != Tool::None)
                 || matches!(btn, Btn::Mode(m) if *m == self.mode && !self.editing)
-                || (*btn == Btn::Record && self.record);
+                || (*btn == Btn::Record && self.record)
+                || (*btn == Btn::Image && self.pic.is_some());
             let disabled = self.record && *btn == Btn::Mode(Mode::Free);
             let hov = self.hover == Some(*btn);
             let rr = Path::rrect(bx, by, bw, bh, 11.0 * s);
@@ -823,8 +939,10 @@ impl Overlay {
                 Btn::Tool(Tool::Censor) => Icon::Censor,
                 Btn::Tool(Tool::Arrow) => Icon::Arrow,
                 Btn::Tool(Tool::Line) | Btn::Tool(Tool::None) => Icon::Line,
+                Btn::Tool(Tool::Circle) => Icon::Circle,
                 Btn::Tool(Tool::Pen) => Icon::Pen,
-                Btn::Color => Icon::Color(PALETTE[self.color]),
+                Btn::Image => Icon::Image,
+                Btn::Color => Icon::Color(palette()[self.color]),
                 Btn::Undo => Icon::Undo,
                 Btn::Save => Icon::Save,
                 Btn::Copy => Icon::Copy,
@@ -870,10 +988,67 @@ impl Overlay {
     unsafe fn commit_text(&mut self) {
         if let Some(t) = self.text.take() {
             if !t.s.trim().is_empty() {
-                self.anns.push(Ann::Text { x: t.x, y: t.y, s: t.s, c: PALETTE[self.color], size: 26.0 * self.s });
+                self.anns.push(Ann::Text { x: t.x, y: t.y, s: t.s, c: palette()[self.color], size: 26.0 * self.s });
                 self.render_work();
             }
         }
+    }
+
+    /// Places the image being edited: from now on it is part of the capture
+    /// (and Undo takes it away).
+    unsafe fn commit_pic(&mut self) {
+        if let Some((pic, r)) = self.pic.take() {
+            self.anns.push(Ann::Image(pic, r));
+            self.render_work();
+        }
+    }
+
+    /// Asks for an image file and puts it in the middle of the selection.
+    unsafe fn add_image(&mut self) {
+        let exts = "*.png;*.jpg;*.jpeg;*.jfif;*.bmp;*.gif;*.tif;*.tiff;*.ico";
+        let path = file_dialog(self.hwnd, &config::pictures_dir(), "Add an image to the screenshot", Some(("Images", exts)));
+        force_foreground(self.hwnd);
+        let Some(path) = path else { return };
+        let Some(mut img) = decode_file(&path) else {
+            self.hint = Some("Couldn't open that image".into());
+            SetTimer(self.hwnd, 7, 1800, None);
+            return;
+        };
+        // a big photo is kept at screen size: plenty of detail, and quick to redraw while dragging
+        if img.w > self.w || img.h > self.h {
+            img = img.fit(self.w, self.h);
+        }
+        let bmp = bitmap_over(img.w, img.h, img.px.as_mut_ptr(), PF_ARGB);
+        // at most 60 % of the selection, never enlarged
+        let b = self.sel;
+        let k = (rw(&b) as f32 * 0.6 / img.w as f32).min(rh(&b) as f32 * 0.6 / img.h as f32).min(1.0);
+        let (w, h) = ((img.w as f32 * k).max(1.0), (img.h as f32 * k).max(1.0));
+        let (cx, cy) = ((b.left + b.right) as f32 / 2.0, (b.top + b.bottom) as f32 / 2.0);
+        let r = [(cx - w / 2.0).round(), (cy - h / 2.0).round(), w, h];
+        // the Picture owns the pixels; moving the Img keeps its buffer where the bitmap points
+        self.pic = Some((Rc::new(Picture { img, bmp }), r));
+    }
+
+    /// Corner and edge-middle grips of an image box, with the edges each one moves.
+    fn pic_handles(r: &[f32; 4]) -> [(f32, f32); 8] {
+        let (l, t, rr, b) = (r[0], r[1], r[0] + r[2], r[1] + r[3]);
+        let (mx, my) = ((l + rr) / 2.0, (t + b) / 2.0);
+        [(l, t), (rr, t), (rr, b), (l, b), (mx, t), (rr, my), (mx, b), (l, my)]
+    }
+
+    /// What a press at (x, y) does to the image being placed: Some(0) moves it,
+    /// Some(edge mask) resizes it, None misses it.
+    fn pic_at(&self, x: i32, y: i32) -> Option<u8> {
+        let (_, r) = self.pic.as_ref()?;
+        let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+        let reach = 9.0 * self.s;
+        const MASKS: [u8; 8] = [1 | 2, 4 | 2, 4 | 8, 1 | 8, 2, 4, 8, 1];
+        for (i, (hx, hy)) in Self::pic_handles(r).iter().enumerate() {
+            if (x - hx).abs() <= reach && (y - hy).abs() <= reach {
+                return Some(MASKS[i]);
+            }
+        }
+        (x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3]).then_some(0)
     }
 
     unsafe fn crop(&self) -> Option<Img> {
@@ -919,6 +1094,7 @@ impl Overlay {
 
     unsafe fn finish(&mut self, how: Out) {
         self.commit_text();
+        self.commit_pic();
         let img = self.crop();
         self.close();
         if let Some(img) = img {
@@ -953,14 +1129,23 @@ impl Overlay {
             }
             Btn::Tool(t) => {
                 self.commit_text();
+                self.commit_pic();
                 self.tool = if self.tool == t { Tool::None } else { t };
             }
+            Btn::Image => {
+                self.commit_text();
+                self.commit_pic();
+                ReleaseCapture();
+                self.add_image();
+            }
             Btn::Color => {
-                self.color = (self.color + 1) % PALETTE.len();
+                self.color = (self.color + 1) % palette().len();
             }
             Btn::Undo => {
                 if self.text.is_some() {
                     self.text = None;
+                } else if self.pic.is_some() {
+                    self.pic = None;
                 } else {
                     self.anns.pop();
                     self.render_work();
@@ -986,6 +1171,18 @@ impl Overlay {
         }
         if self.in_bar(x, y) {
             return;
+        }
+        if self.pic.is_some() {
+            if let Some(m) = self.pic_at(x, y) {
+                self.cur = (x, y);
+                self.start = (x, y);
+                self.pic_from = self.pic.as_ref().map(|p| p.1).unwrap_or_default();
+                self.drag = Drag::Pic(m);
+                SetCapture(self.hwnd);
+                return;
+            }
+            // pressing anywhere else places it, then the press does what it normally does
+            self.commit_pic();
         }
         if let Some(m) = self.handle_at(x, y) {
             self.commit_text();
@@ -1016,11 +1213,12 @@ impl Overlay {
                 }
                 t => {
                     let p = self.clamp_pt(x, y);
-                    let c = PALETTE[self.color];
+                    let c = palette()[self.color];
                     let w = self.width * self.s;
                     self.pending = Some(match t {
                         Tool::Arrow => Ann::Line { a: p, b: p, c, w, arrow: true },
                         Tool::Line => Ann::Line { a: p, b: p, c, w, arrow: false },
+                        Tool::Circle => Ann::Ellipse { a: p, b: p, c, w },
                         Tool::Pen => Ann::Stroke { pts: vec![p], c, w },
                         Tool::Blur => Ann::Blur(norm((x, y), (x, y)), self.blur_k),
                         _ => Ann::Censor(norm((x, y), (x, y))),
@@ -1090,11 +1288,65 @@ impl Overlay {
                     self.redraw();
                 }
             }
+            Drag::Pic(m) => {
+                let (dx, dy) = ((x - self.start.0) as f32, (y - self.start.1) as f32);
+                let f = self.pic_from;
+                let min = 8.0 * self.s;
+                let (mut l, mut t, mut r, mut b) = (f[0], f[1], f[0] + f[2], f[1] + f[3]);
+                if m == 0 {
+                    (l, t, r, b) = (l + dx, t + dy, r + dx, b + dy);
+                } else {
+                    if m & 1 != 0 {
+                        l = (l + dx).min(r - min);
+                    }
+                    if m & 4 != 0 {
+                        r = (r + dx).max(l + min);
+                    }
+                    if m & 2 != 0 {
+                        t = (t + dy).min(b - min);
+                    }
+                    if m & 8 != 0 {
+                        b = (b + dy).max(t + min);
+                    }
+                    // corners keep the picture's shape unless Shift is held
+                    if m & 5 != 0 && m & 10 != 0 && GetKeyState(0x10) >= 0 {
+                        let k = ((r - l) / f[2]).max((b - t) / f[3]);
+                        let (w, h) = (f[2] * k, f[3] * k);
+                        if m & 1 != 0 {
+                            l = r - w;
+                        } else {
+                            r = l + w;
+                        }
+                        if m & 2 != 0 {
+                            t = b - h;
+                        } else {
+                            b = t + h;
+                        }
+                    }
+                }
+                if let Some((_, pr)) = &mut self.pic {
+                    *pr = [l, t, r - l, b - t];
+                }
+                self.redraw();
+            }
             Drag::Ann => {
                 let p = self.clamp_pt(x, y);
                 let start = self.start;
+                let bounds = self.edit_bounds();
                 match &mut self.pending {
                     Some(Ann::Line { b, .. }) => *b = p,
+                    Some(Ann::Ellipse { a, b, .. }) => {
+                        *b = p;
+                        // Shift: a perfect circle, as big as the drag's longer side allows
+                        if GetKeyState(0x10) < 0 {
+                            let (dx, dy) = (p.0 - a.0, p.1 - a.1);
+                            let d = dx.abs().max(dy.abs());
+                            let r = bounds;
+                            let fit = |from: f32, dir: f32, lo: i32, hi: i32| if dir < 0.0 { from - lo as f32 } else { hi as f32 - 0.5 - from };
+                            let d = d.min(fit(a.0, dx, r.left, r.right)).min(fit(a.1, dy, r.top, r.bottom)).max(0.0);
+                            *b = (a.0 + d.copysign(dx), a.1 + d.copysign(dy));
+                        }
+                    }
                     Some(Ann::Stroke { pts, .. }) => {
                         if let Some(l) = pts.last() {
                             if (l.0 - p.0).abs() + (l.1 - p.1).abs() >= 1.5 {
@@ -1161,7 +1413,7 @@ impl Overlay {
                 ReleaseCapture();
                 if let Some(p) = self.pending.take() {
                     let keep = match &p {
-                        Ann::Line { a, b, .. } => (a.0 - b.0).abs() + (a.1 - b.1).abs() > 3.0,
+                        Ann::Line { a, b, .. } | Ann::Ellipse { a, b, .. } => (a.0 - b.0).abs() + (a.1 - b.1).abs() > 3.0,
                         Ann::Blur(r, _) | Ann::Censor(r) => rw(r) > 2 && rh(r) > 2,
                         _ => true,
                     };
@@ -1172,7 +1424,7 @@ impl Overlay {
                 self.render_work();
                 self.redraw();
             }
-            Drag::Resize(_) => {
+            Drag::Resize(_) | Drag::Pic(_) => {
                 self.drag = Drag::None;
                 ReleaseCapture();
                 self.layout();
@@ -1193,9 +1445,39 @@ impl Overlay {
             }
             return;
         }
+        if self.pic.is_some() && self.drag == Drag::None {
+            let step = if GetKeyState(0x10) < 0 { 10.0 } else { 1.0 };
+            let nudge = match vk {
+                0x25 => Some((-step, 0.0)),
+                0x26 => Some((0.0, -step)),
+                0x27 => Some((step, 0.0)),
+                0x28 => Some((0.0, step)),
+                _ => None,
+            };
+            match vk {
+                // Esc / Delete / Backspace take the image away, Enter places it
+                0x1B | 0x2E | 0x08 => self.pic = None,
+                0x0D => self.commit_pic(),
+                _ if nudge.is_some() => {
+                    if let (Some((_, r)), Some((dx, dy))) = (&mut self.pic, nudge) {
+                        r[0] += dx;
+                        r[1] += dy;
+                    }
+                }
+                _ => return self.on_tool_key(vk, ctrl),
+            }
+            return self.redraw();
+        }
+        self.on_tool_key(vk, ctrl)
+    }
+
+    unsafe fn on_tool_key(&mut self, vk: u32, ctrl: bool) {
         match vk {
             0x1B => {
                 if self.drag != Drag::None {
+                    if let (Drag::Pic(_), Some((_, r))) = (self.drag, &mut self.pic) {
+                        *r = self.pic_from; // Esc while dragging puts the image back
+                    }
                     self.drag = Drag::None;
                     self.pending = None;
                     ReleaseCapture();
@@ -1210,12 +1492,22 @@ impl Overlay {
             0x53 if ctrl && self.editing => self.finish(Out::Save),
             0x5A if ctrl && self.editing => self.press(Btn::Undo),
             _ if ctrl => {}
-            0x54 if self.editing => self.press(Btn::Tool(Tool::Text)),
-            0x42 if self.editing => self.press(Btn::Tool(Tool::Blur)),
-            0x58 if self.editing => self.press(Btn::Tool(Tool::Censor)),
-            0x41 if self.editing => self.press(Btn::Tool(Tool::Arrow)),
-            0x4C if self.editing => self.press(Btn::Tool(Tool::Line)),
-            0x50 if self.editing => self.press(Btn::Tool(Tool::Pen)),
+            0x54 | 0x42 | 0x58 | 0x41 | 0x4C | 0x4F | 0x50 if self.editing => {
+                let t = match vk {
+                    0x54 => Tool::Text,
+                    0x42 => Tool::Blur,
+                    0x58 => Tool::Censor,
+                    0x41 => Tool::Arrow,
+                    0x4C => Tool::Line,
+                    0x4F => Tool::Circle,
+                    _ => Tool::Pen,
+                };
+                // tools switched off in Advanced settings ignore their key too
+                if app::app().cfg.tool_on(t.id()) {
+                    self.press(Btn::Tool(t));
+                }
+            }
+            0x49 if self.editing && app::app().cfg.tool_on(config::BAR_IMAGE) => self.press(Btn::Image),
             0x43 if self.editing => self.press(Btn::Color),
             0x52 if !self.editing => self.press(Btn::Mode(Mode::Region)),
             0x46 if !self.editing => self.press(Btn::Mode(Mode::Free)),
@@ -1225,7 +1517,7 @@ impl Overlay {
         }
     }
 
-    /// Scroll wheel: thickness for line / arrow / pencil, strength for blur.
+    /// Scroll wheel: thickness for line / arrow / circle / pencil, strength for blur.
     unsafe fn on_wheel(&mut self, delta: i32) {
         if !self.editing {
             return;
@@ -1237,10 +1529,10 @@ impl Overlay {
         }
         self.wheel -= steps * 120;
         match self.tool {
-            Tool::Arrow | Tool::Line | Tool::Pen => {
+            Tool::Arrow | Tool::Line | Tool::Circle | Tool::Pen => {
                 self.width = (self.width + steps as f32).clamp(1.0, 30.0);
                 let w = self.width * self.s;
-                if let Some(Ann::Line { w: pw, .. } | Ann::Stroke { w: pw, .. }) = &mut self.pending {
+                if let Some(Ann::Line { w: pw, .. } | Ann::Ellipse { w: pw, .. } | Ann::Stroke { w: pw, .. }) = &mut self.pending {
                     *pw = w;
                 }
                 self.hint = Some(format!("Thickness {}", self.width as i32));
@@ -1301,9 +1593,12 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_SETCURSOR => {
             let c = cursor();
             let (cx, cy) = (c.x - ov.vx, c.y - ov.vy);
-            let grip = if ov.drag == Drag::None { ov.handle_at(cx, cy) } else { None };
+            let on_pic = if ov.drag == Drag::None && !ov.in_bar(cx, cy) { ov.pic_at(cx, cy) } else { None };
+            let grip = if ov.drag == Drag::None { on_pic.or_else(|| ov.handle_at(cx, cy)) } else { None };
             let id = if ov.drag == Drag::None && ov.hit(cx, cy).is_some() {
                 IDC_HAND
+            } else if on_pic == Some(0) {
+                IDC_SIZEALL
             } else if let Some(m) = grip {
                 match m {
                     3 | 12 => IDC_SIZENWSE,
@@ -1336,7 +1631,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         WM_LBUTTONDBLCLK => {
-            if ov.editing && ov.tool == Tool::None && rect_has(&ov.sel, x, y) && ov.handle_at(x, y).is_none() {
+            if ov.editing && ov.tool == Tool::None && ov.pic.is_none() && rect_has(&ov.sel, x, y) && ov.handle_at(x, y).is_none() {
                 ov.finish(Out::Default);
             } else {
                 ov.on_down(x, y);
@@ -1356,6 +1651,9 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_RBUTTONDOWN => {
             if ov.text.is_some() {
                 ov.text = None;
+                ov.redraw();
+            } else if ov.pic.is_some() && ov.drag == Drag::None {
+                ov.pic = None;
                 ov.redraw();
             } else if ov.editing {
                 ov.back_to_select();

@@ -13,7 +13,9 @@ pub enum Icon {
     Censor,
     Arrow,
     Line,
+    Circle,
     Pen,
+    Image,
     Color(u32),
     Undo,
     Save,
@@ -21,6 +23,7 @@ pub enum Icon {
     Close,
     Record,
     Folder,
+    Gear,
 }
 
 fn lighten(c: u32, t: f32) -> u32 {
@@ -128,6 +131,13 @@ pub fn draw(g: &Gfx, icon: Icon, x: f32, y: f32, s: f32) {
                 g.stroke(&k, 0x70000000, 0.6);
             }
         }
+        Icon::Circle => {
+            // glossy ring, drawn like the line tool's tube
+            let e = Path::ellipse(3.4, 4.4, 17.2, 15.2);
+            g.stroke(&Path::ellipse(3.8, 5.3, 17.2, 15.2), 0x50000000, 3.0);
+            g.stroke(&e, 0xFF2BA84A, 2.6);
+            g.stroke(&Path::arc(3.0, 4.0, 17.2, 15.2, 195.0, 110.0), 0xA0FFFFFF, 0.8);
+        }
         Icon::Pen => {
             // glossy faceted pencil
             let (tx, ty) = (4.0f32, 20.0f32);
@@ -144,6 +154,19 @@ pub fn draw(g: &Gfx, icon: Icon, x: f32, y: f32, s: f32) {
             g.fill(&quad(5.2, 15.2, 0.9, hw), 0xFFC98C00);
             g.fill_lin(&quad(15.2, 17.4, -hw, hw), p(16.0, -hw), p(16.0, hw), 0xFFF5F5F5, 0xFF7F858E);
             g.fill_lin(&quad(17.4, 20.2, -hw, hw), p(18.0, -hw), p(18.0, hw), 0xFFFFA3B1, 0xFFC4566A);
+        }
+        Icon::Image => {
+            // framed photo: sky, sun and hills
+            let frame = Path::rrect(2.5, 4.0, 19.0, 16.0, 2.4);
+            g.fill(&Path::rrect(2.9, 4.9, 19.0, 16.0, 2.4), 0x40000000);
+            g.fill_v(&frame, 4.0, 20.0, 0xFFFFFFFF, 0xFFD5DAE1);
+            g.stroke(&frame, 0x70000000, 0.7);
+            let pic = Path::rect(4.6, 6.1, 14.8, 11.8);
+            g.fill_v(&pic, 6.1, 17.9, 0xFF6FB8FF, 0xFFC9E6FF);
+            g.fill_radial(&Path::circle(15.6, 9.4, 2.1), 15.0, 8.8, 0xFFFFF4B0, 0xFFF5B300);
+            let hills = [(4.6, 17.9), (4.6, 15.6), (9.0, 11.2), (13.4, 16.0), (15.6, 13.6), (19.4, 17.4), (19.4, 17.9)];
+            g.fill_v(&Path::poly(&hills), 11.2, 17.9, 0xFF5CC46A, 0xFF23843A);
+            g.line(4.0, 5.2, 20.0, 5.2, 0x90FFFFFF, 0.6);
         }
         Icon::Color(c) => {
             let ring = Path::circle(12.0, 12.0, 9.8);
@@ -216,8 +239,32 @@ pub fn draw(g: &Gfx, icon: Icon, x: f32, y: f32, s: f32) {
             g.stroke(&front, 0x60603C00, 0.6);
             g.line(3.5, 9.5, 20.5, 9.5, 0x90FFFFFF, 0.6);
         }
+        Icon::Gear => {
+            let gear = Path::poly(&gear_points(12.0, 12.0, 10.0, 7.6, 8));
+            g.fill(&Path::poly(&gear_points(12.3, 12.8, 10.0, 7.6, 8)), 0x40000000);
+            g.fill_v(&gear, 2.0, 22.0, 0xFFE4E8EE, 0xFF7D858F);
+            g.stroke(&gear, 0x80000000, 0.6);
+            let hub = Path::circle(12.0, 12.0, 3.4);
+            g.fill_v(&hub, 8.6, 15.4, 0xFF3A3F46, 0xFF8A919B);
+            g.stroke(&hub, 0x70000000, 0.6);
+            g.fill(&Path::ellipse(6.0, 4.0, 12.0, 5.0), 0x50FFFFFF);
+        }
     }
     g.restore(st);
+}
+
+/// Outline of a cog: `teeth` flat-topped teeth between radius `r_in` and `r_out`.
+pub fn gear_points(cx: f32, cy: f32, r_out: f32, r_in: f32, teeth: usize) -> Vec<(f32, f32)> {
+    let step = 2.0 * PI / teeth as f32;
+    let mut pts = Vec::with_capacity(teeth * 4);
+    for i in 0..teeth {
+        let a = i as f32 * step - PI / 2.0;
+        for (da, r) in [(-0.26, r_in), (-0.15, r_out), (0.15, r_out), (0.26, r_in)] {
+            let t = a + da * step;
+            pts.push((cx + r * t.cos(), cy + r * t.sin()));
+        }
+    }
+    pts
 }
 
 /// The Aperture app icon: a skeuomorphic camera, drawn on a 256 grid.

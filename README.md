@@ -90,16 +90,19 @@ The defaults are:
 **In the capture overlay**
 
 - **Choosing an area:** `R` Region · `F` Freeform · `W` Full screen · `V` Record video. Click without dragging to capture the whole monitor.
-- **Tools:** `T` Text · `B` Blur · `X` Black bar · `A` Arrow · `L` Line · `P` Pencil (freehand) · `C` Change color.
+- **Tools:** `T` Text · `B` Blur · `X` Black bar · `A` Arrow · `L` Line · `O` Circle (hold `Shift` for a perfect circle) · `P` Pencil (freehand) · `I` Add image from a file · `C` Change color.
+- **Images:** drag to move, drag a corner to resize (`Shift` to stretch freely) or an edge to stretch, arrow keys to nudge, `Delete` / `Esc` / right-click to remove, `Enter` or click elsewhere to place it.
 - **Editing:** `Ctrl+Z` Undo · Right-click to reselect.
 - **Finishing:** `Enter`, `Ctrl+C` or double-click to copy (and save, if that's on) · `Ctrl+S` Save to folder · `Esc` Cancel.
-- **Adjusting:** scroll the mouse wheel to change the thickness of lines, arrows and pencil strokes, or the strength of the blur. `Shift+Enter` starts a new line in text.
+- **Adjusting:** scroll the mouse wheel to change the thickness of lines, arrows, circles and pencil strokes, or the strength of the blur. `Shift+Enter` starts a new line in text.
 
 ## Tray & settings
 
 Aperture's camera icon sits in the taskbar's system tray.
 - Left-click it to open Settings & History.
 - Right-click it for quick captures or to quit.
+
+The gear next to the close button opens **Advanced settings**: reorder the capture toolbar, hide tools you don't use, change the six colors (color square, R/G/B sliders or a hex code), and choose whether blur and black bars also cover the arrows, text and images drawn before them.
 
 Settings has these options:
 - Copy to clipboard: on or off.

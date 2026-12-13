@@ -22,6 +22,63 @@ pub struct Config {
     pub replay_fps: u32,
     pub replay_res: u32,
     pub video_folder: String,
+    /// capture toolbar: button ids (see BAR_KEYS) in the order they are shown
+    pub bar: Vec<u8>,
+    /// annotation tools switched off in Advanced settings (bit per tool id)
+    pub tools_off: u16,
+    /// the colors the Color button cycles through (0xAARRGGBB)
+    pub palette: [u32; 6],
+    /// blur and black bars cover the arrows, text, images etc. drawn before
+    /// them (in drawing order), instead of always sitting underneath
+    pub redact_top: bool,
+}
+
+/// Capture toolbar buttons. Ids below BAR_TOOLS are annotation tools, which
+/// can be switched off; the rest are always shown.
+pub const BAR_KEYS: [&str; 13] = ["text", "blur", "censor", "arrow", "line", "circle", "pen", "image", "color", "undo", "save", "copy", "close"];
+pub const BAR_NAMES: [&str; 13] = ["Text", "Blur", "Black bar", "Arrow", "Line", "Circle", "Pencil", "Image", "Color", "Undo", "Save", "Copy", "Close"];
+pub const BAR_IMAGE: u8 = 7;
+pub const BAR_TOOLS: u8 = 8;
+pub const BAR_COLOR: u8 = 8;
+pub const BAR_UNDO: u8 = 9;
+pub const BAR_SAVE: u8 = 10;
+pub const BAR_COPY: u8 = 11;
+pub fn default_bar() -> Vec<u8> {
+    (0..BAR_KEYS.len() as u8).collect()
+}
+/// Buttons are grouped (tools · color & undo · save, copy & close); a separator
+/// goes wherever two neighbours belong to different groups.
+pub fn bar_group(id: u8) -> u8 {
+    match id {
+        0..BAR_TOOLS => 0,
+        BAR_COLOR | BAR_UNDO => 1,
+        _ => 2,
+    }
+}
+pub const DEFAULT_PALETTE: [u32; 6] = [0xFFFF3B30, 0xFFFFCC00, 0xFF34C759, 0xFF0A84FF, 0xFFFFFFFF, 0xFF111111];
+
+fn parse_bar(v: &str) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    for k in v.split(',') {
+        if let Some(i) = BAR_KEYS.iter().position(|b| *b == k.trim()).filter(|i| !out.contains(&(*i as u8))) {
+            out.push(i as u8);
+        }
+    }
+    // buttons added in a later version (or missing from a hand-edited file) go
+    // next to their old neighbour, so an upgrade keeps the user's order
+    for id in 0..BAR_KEYS.len() as u8 {
+        if !out.contains(&id) {
+            let at = id.checked_sub(1).and_then(|prev| out.iter().position(|b| *b == prev)).map_or(out.len(), |p| p + 1);
+            out.insert(at, id);
+        }
+    }
+    out
+}
+
+impl Config {
+    pub fn tool_on(&self, id: u8) -> bool {
+        id >= BAR_TOOLS || self.tools_off & (1 << id) == 0
+    }
 }
 
 pub const CLIP_STEPS: [u32; 12] = [15, 30, 45, 60, 90, 120, 180, 300, 600, 900, 1200, 1800];
@@ -203,6 +260,10 @@ impl Config {
             replay_fps: 30,
             replay_res: 0,
             video_folder: Self::default_video_folder(),
+            bar: default_bar(),
+            tools_off: 0,
+            palette: DEFAULT_PALETTE,
+            redact_top: false,
         };
         // older versions had one frame rate / resolution for both
         let (mut old_fps, mut old_res) = (None, None);
@@ -229,6 +290,23 @@ impl Config {
                         "rec_res" => (c.rec_res, has_res[0]) = (res(v), true),
                         "replay_fps" => (c.replay_fps, has_fps[1]) = (fps(v), true),
                         "replay_res" => (c.replay_res, has_res[1]) = (res(v), true),
+                        "toolbar" => c.bar = parse_bar(v),
+                        "redact_over_all" => c.redact_top = v == "1",
+                        "tools_off" => {
+                            c.tools_off = 0;
+                            for k in v.split(',') {
+                                if let Some(i) = BAR_KEYS[..BAR_TOOLS as usize].iter().position(|b| *b == k.trim()) {
+                                    c.tools_off |= 1 << i;
+                                }
+                            }
+                        }
+                        "colors" => {
+                            for (i, h) in v.split(',').take(6).enumerate() {
+                                if let Some(col) = parse_hex(h) {
+                                    c.palette[i] = col;
+                                }
+                            }
+                        }
                         k => {
                             if let Some(i) = ACTION_KEYS.iter().position(|a| *a == k) {
                                 c.binds[i] = parse_binds(v);
@@ -272,8 +350,31 @@ impl Config {
             let [a, c] = self.binds[i];
             s += &format!("{k}={}:{},{}:{}\n", a.mods, a.vk, c.mods, c.vk);
         }
+        let bar: Vec<&str> = self.bar.iter().map(|i| BAR_KEYS[*i as usize]).collect();
+        let off: Vec<&str> = (0..BAR_TOOLS).filter(|i| !self.tool_on(*i)).map(|i| BAR_KEYS[i as usize]).collect();
+        let colors: Vec<String> = self.palette.iter().map(|c| hex(*c)).collect();
+        s += &format!("toolbar={}\ntools_off={}\ncolors={}\nredact_over_all={}\n", bar.join(","), off.join(","), colors.join(","), b(self.redact_top));
         let _ = std::fs::write(std::path::Path::new(&d).join("settings.ini"), s);
     }
+}
+
+/// "#RRGGBB" (or "RRGGBB", "#RGB") to an opaque color.
+pub fn parse_hex(t: &str) -> Option<u32> {
+    let t = t.trim().trim_start_matches('#');
+    let v = u32::from_str_radix(t, 16).ok()?;
+    match t.len() {
+        6 => Some(0xFF00_0000 | v),
+        3 => {
+            let (r, g, b) = ((v >> 8) & 15, (v >> 4) & 15, v & 15);
+            Some(0xFF00_0000 | ((r * 17) << 16) | ((g * 17) << 8) | (b * 17))
+        }
+        _ => None,
+    }
+}
+
+/// An opaque color as "#RRGGBB".
+pub fn hex(c: u32) -> String {
+    format!("#{:06X}", c & 0x00FF_FFFF)
 }
 
 fn join(dir: &str, name: &str) -> String {
