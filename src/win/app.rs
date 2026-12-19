@@ -84,6 +84,8 @@ pub unsafe fn run(arg: &str) {
     crate::config::apply_binds(&app().cfg);
     if app().cfg.replay {
         replay_apply();
+    } else {
+        crate::media::warm_up();
     }
     hook::start(main);
     match arg {
@@ -222,6 +224,19 @@ unsafe fn on_media(ev: crate::media::MediaEvent) {
             let title = if clip { "Clip saved" } else { "Recording saved" };
             let sub = format!("{}  ·  {}", fmt_dur(secs), if copied { "Copied · click to open" } else { "Click to open" });
             toast::show_icon(crate::icons::Icon::Record, title, &sub, Some(p));
+        }
+        RecordFailed { id, msg, saved } => {
+            let current = crate::rec::ended(id);
+            match saved {
+                // one notification for both: why it stopped, and that it was kept
+                Some((path, secs)) => {
+                    let p = path.to_string_lossy().into_owned();
+                    let copied = app().cfg.copy && clip::set_file(app().main, &p);
+                    let sub = format!("{} saved{}  ·  {msg}", fmt_dur(secs), if copied { " & copied" } else { "" });
+                    toast::show_icon(crate::icons::Icon::Record, "Recording stopped early", &sub, Some(p));
+                }
+                None => toast::show_icon(crate::icons::Icon::Record, if current { "Recording failed" } else { "Recording problem" }, &msg, None),
+            }
         }
         Error(e) => toast::show_icon(crate::icons::Icon::Record, "Video problem", &e, None),
     }

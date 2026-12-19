@@ -1,16 +1,20 @@
 //! Windows backend: Win32 windows, GDI+ drawing, DXGI capture and Media Foundation video.
 pub mod app;
+pub mod capture;
 pub mod clip;
 pub mod config_sys;
 pub mod dialog;
+pub mod encoder;
 pub mod gfx;
 pub mod hook;
 pub mod install;
 pub mod media;
+pub mod mp4;
 pub mod overlay;
 pub mod rec;
 pub mod selftest;
 pub mod settings;
+pub mod sink;
 pub mod toast;
 pub mod util;
 

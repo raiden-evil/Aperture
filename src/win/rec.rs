@@ -106,11 +106,27 @@ pub unsafe fn stop() {
         media::stop_record(a.id);
         toast::show_icon(crate::icons::Icon::Record, "Finishing recording…", "One moment", None);
     }
+    hide_ui(r);
+}
+
+unsafe fn hide_ui(r: &mut Rec) {
     KillTimer(r.ctrl, 1);
     ShowWindow(r.ctrl, SW_HIDE);
     for b in r.borders {
         ShowWindow(b, SW_HIDE);
     }
+}
+
+/// A recording ended by itself (it couldn't start, or broke off): drop its UI.
+/// True if it was the one on screen.
+pub unsafe fn ended(id: u64) -> bool {
+    let Some(r) = R.try_get() else { return false };
+    let current = r.active.as_ref().is_some_and(|a| a.id == id);
+    if current {
+        r.active = None;
+        hide_ui(r);
+    }
+    current
 }
 
 unsafe fn show_ui(r: &mut Rec) {

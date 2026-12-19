@@ -111,6 +111,7 @@ pub fn main() {
         pill: None,
         replay: None,
         replay_starting: false,
+        replay_lost: Vec::new(),
         next_tick: Instant::now(),
         primary: (0, 0, 1920, 1080),
     };
@@ -140,6 +141,8 @@ struct App {
     pill: Option<rec::Pill>,
     replay: Option<media::Replay>,
     replay_starting: bool,
+    /// when the replay buffer's pipeline last stopped by itself (X11 restarts it)
+    replay_lost: Vec<Instant>,
     next_tick: Instant,
     /// primary monitor in desktop pixels (x, y, w, h), for the replay buffer
     primary: (i32, i32, i32, i32),
@@ -290,13 +293,36 @@ impl App {
             return;
         };
         if r.ended() {
-            self.replay = None;
-            output::notify("Replay clips stopped", "Screen sharing ended. Toggle Replay clips to restart it.", "aperture", None);
+            if self.replay_ended() {
+                output::notify("Couldn't save the clip", "Replay clips had stopped and are starting again.", "aperture", None);
+            }
             return;
         }
         let path = std::path::Path::new(&self.cfg.video_folder).join(format!("Aperture Clip {}.mp4", output::timestamp()));
         media::save_clip(r, path);
         output::notify("Saving clip…", &format!("Last {}", crate::config::fmt_secs(self.cfg.replay_secs)), "aperture", None);
+    }
+
+    /// The replay buffer's pipeline stopped by itself. On Wayland that means screen
+    /// sharing was ended from the desktop, which is the user's call. On X11 it broke
+    /// (e.g. the screen size changed): start it again, unless it keeps failing.
+    /// True when it is being restarted.
+    fn replay_ended(&mut self) -> bool {
+        self.replay = None;
+        if self.wayland {
+            output::notify("Replay clips stopped", "Screen sharing ended. Toggle Replay clips to restart it.", "aperture", None);
+            return false;
+        }
+        let now = Instant::now();
+        self.replay_lost.retain(|t| now.duration_since(*t) < Duration::from_secs(300));
+        self.replay_lost.push(now);
+        if self.replay_lost.len() > 3 {
+            let why = format!("{} Toggle Replay clips to try again.", media::replay_error());
+            output::notify("Replay clips stopped", &why, "aperture", None);
+            return false;
+        }
+        self.replay_apply(false);
+        true
     }
 
     /// Start, restart or stop the replay buffer to match the settings.
@@ -634,8 +660,12 @@ impl ApplicationHandler<UserEvent> for App {
                 self.stop_recording(); // e.g. sharing was stopped from the desktop's indicator
             }
             if self.replay.as_mut().is_some_and(|r| r.ended()) {
-                self.replay = None;
-                output::notify("Replay clips stopped", "Screen sharing ended. Toggle Replay clips to restart it.", "aperture", None);
+                // the monitor may have changed size
+                if let Some(m) = el.primary_monitor().or_else(|| el.available_monitors().next()) {
+                    let (p, s) = (m.position(), m.size());
+                    self.primary = (p.x, p.y, s.width as i32, s.height as i32);
+                }
+                self.replay_ended();
             }
         }
         el.set_control_flow(ControlFlow::WaitUntil(hint.map_or(self.next_tick, |h| h.min(self.next_tick))));
