@@ -1,6 +1,6 @@
 [package]
 name = "aperture"
-version = "1.0.0"
+version = "1.7.2"
 edition = "2024"
 description = "Aperture - ultra lightweight screenshot tool for Windows and Linux"
 build = "build.rs"
@@ -21,7 +21,9 @@ features = [
     "Win32_Graphics_GdiPlus",
     "Win32_Graphics_Dwm",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Devices_HumanInterfaceDevice",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_HiDpi",

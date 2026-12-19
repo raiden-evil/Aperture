@@ -13,6 +13,8 @@
 mod config;
 #[cfg_attr(target_os = "linux", allow(dead_code))]
 mod icons;
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+mod glyphs;
 mod img;
 mod store;
 #[cfg_attr(target_os = "linux", allow(dead_code))]
@@ -22,7 +24,7 @@ mod video;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
-use win::{app, clip, config_sys, dialog, gfx, hook, install, media, overlay, rec, settings, toast, util};
+use win::{app, clip, config_sys, dialog, gfx, hook, install, media, overlay, pad, rec, settings, toast, util};
 
 #[cfg(target_os = "linux")]
 mod linux;

@@ -11,6 +11,7 @@ pub mod install;
 pub mod media;
 pub mod mp4;
 pub mod overlay;
+pub mod pad;
 pub mod rec;
 pub mod selftest;
 pub mod settings;

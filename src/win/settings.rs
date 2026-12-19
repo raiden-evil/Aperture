@@ -2,8 +2,9 @@
 //! and tabs for clipboard history, shortcuts, recording and theme. The gear in
 //! the header opens Advanced settings: the capture toolbar's buttons and colors.
 use crate::app::{self, app};
-use crate::config;
+use crate::config::{self, SLOTS};
 use crate::gfx::*;
+use crate::glyphs;
 use crate::hook;
 use crate::icons::{self, Icon};
 use crate::overlay::Dib;
@@ -33,6 +34,11 @@ enum Hit {
     Uninstall,
     Tab(u8),
     Bind(usize, usize),
+    /// the "more" button of an action: its full list of shortcuts
+    More(usize),
+    KeysBack,
+    /// remove one shortcut in the full list
+    Remove(usize, usize),
     ResetKeys,
     Replay,
     ClipMinus,
@@ -108,6 +114,10 @@ pub struct Settings {
     autostart: bool,
     tab: u8,
     recording: Option<(usize, usize)>,
+    /// Shortcuts tab showing every shortcut of this action
+    expand: Option<usize>,
+    /// controllers connected when the full list was opened or recording started
+    devices: Vec<String>,
     edit: Option<Edit>,
     /// a single-key shortcut waiting for "Use anyway": (action, slot, shortcut, don't ask again)
     confirm: Option<(usize, usize, config::Bind, bool)>,
@@ -177,31 +187,51 @@ fn section(g: &Gfx, x: f32, y: f32, t: &str) {
     g.text(t, x + 2.0, y, 300.0, 16.0, 10.5, pal().text3, SEMI);
 }
 
-/// Skeuomorphic keyboard key. state: 0 = set, 1 = empty, 2 = recording.
-fn keycap(g: &Gfx, x: f32, y: f32, w: f32, h: f32, label: &str, state: u8, hover: bool) {
+/// Skeuomorphic keyboard key showing a shortcut (controller buttons as glyphs).
+/// state: 0 = set, 1 = empty, 2 = recording. `wide`: the longer texts of the full list.
+fn keycap(g: &Gfx, x: f32, y: f32, w: f32, h: f32, b: &config::Bind, state: u8, hover: bool, wide: bool) {
     let p = pal();
     match state {
         2 => {
             let r = Path::rrect(x, y, w, h, 7.0);
             g.fill_v(&r, y, y + h, if p.dark { 0xFF1D3357 } else { 0xFFEAF2FF }, if p.dark { 0xFF16294A } else { 0xFFD3E4FF });
             g.stroke(&r, 0xFF2D7FF9, 1.6);
-            g.text("Press keys…", x, y, w, h, 10.5, p.link, SEMI | CENTER);
+            let t = if wide { "Press a key, mouse button or controller button…" } else { "Press keys…" };
+            g.text(t, x, y, w, h, 10.5, p.link, SEMI | CENTER);
         }
         1 => {
             let r = Path::rrect(x, y, w, h, 7.0);
             g.fill(&r, if hover { p.key_empty_hover } else { p.key_empty });
             g.stroke(&r, p.card_line, 1.0);
-            g.text("+ Add", x, y, w, h, 11.0, if hover { p.text2 } else { p.text3 }, CENTER);
+            g.text(if wide { "+ Add shortcut" } else { "+ Add" }, x, y, w, h, 11.0, if hover { p.text2 } else { p.text3 }, CENTER);
         }
         _ => {
             g.fill(&Path::rrect(x, y + 1.0, w, h, 7.0), p.key_side);
             let top = Path::rrect(x, y, w, h - 2.5, 7.0);
             g.fill_v(&top, y, y + h - 2.5, p.key0, if hover { p.key_hover1 } else { p.key1 });
             g.stroke(&Path::rrect(x, y, w, h + 1.0, 7.0), p.key_line, 0.8);
-            g.text(label, x + 3.0, y, w - 6.0, h - 2.5, 11.0, p.key_text, SEMI | CENTER);
+            glyphs::draw_bind(g, b, x + 3.0, y, w - 6.0, h - 2.5, 11.0, p.key_text);
         }
     }
 }
+
+/// The small button after an action's two shortcuts: "•••", or "+N" when it has more.
+fn more_button(g: &Gfx, x: f32, y: f32, w: f32, h: f32, extra: usize, hover: bool) {
+    let p = pal();
+    let r = Path::rrect(x, y, w, h, 7.0);
+    g.fill_v(&r, y, y + h, p.btn0, if hover { p.btn_hover1 } else { p.btn1 });
+    g.stroke(&r, p.btn_line, 1.0);
+    if extra > 0 {
+        g.text(&format!("+{extra}"), x - 2.0, y, w + 4.0, h, 10.5, p.link, SEMI | CENTER);
+    } else {
+        let c = if hover { p.text } else { p.text2 };
+        for i in -1..=1 {
+            g.fill(&Path::circle(x + w / 2.0 + i as f32 * 4.5, y + h / 2.0, 1.5), c);
+        }
+    }
+}
+
+const KEY_ICONS: [Icon; 6] = [Icon::Region, Icon::Free, Icon::Full, Icon::Copy, Icon::Record, Icon::Undo];
 
 fn segmented(g: &Gfx, items: &mut Vec<(Hit, [f32; 4])>, x: f32, y: f32, w: f32, h: f32, labels: &[(&str, Hit)], sel: usize, hv: Option<Hit>) {
     let p = pal();
@@ -289,6 +319,9 @@ fn tooltip(g: &Gfx, text: &str, r: [f32; 4]) {
 fn tip(h: Hit, page: u8) -> Option<&'static str> {
     Some(match h {
         Hit::WarnPlain => "Warn about single keys: ask before using a shortcut without Ctrl, Alt or Win",
+        Hit::More(_) => "All shortcuts for this action: up to 6, incl. controllers",
+        Hit::Remove(_, _) => "Remove this shortcut",
+        Hit::KeysBack => "Back to all actions",
         Hit::Gear if page == 0 => "Advanced settings",
         Hit::Gear => "Back to settings",
         Hit::BarUp(_) => "Move earlier (left) in the toolbar",
@@ -410,6 +443,8 @@ pub unsafe fn show() {
             autostart: false,
             tab: 0,
             recording: None,
+            expand: None,
+            devices: Vec::new(),
             edit: None,
             confirm: None,
             page: 0,
@@ -435,6 +470,7 @@ pub unsafe fn show() {
     st.edit = None;
     st.confirm = None;
     st.page = 0;
+    st.expand = None;
     st.drag = None;
     st.hsv = to_hsv(app().cfg.palette[st.swatch]);
     let hwnd = CreateWindowExW(
@@ -463,8 +499,23 @@ pub unsafe fn show() {
 /// Dev helper (`--render-settings <out.png> [tab] [hover]`): paints the settings
 /// window off-screen at 100 % scale, optionally with a number field being edited
 /// (hover "edit"), the replay row hovered (hover "replay"), the single-key
-/// warning hovered (hover "warn") or Advanced settings open (hover "advanced").
+/// warning hovered (hover "warn"), Advanced settings open (hover "advanced"), an
+/// action's full shortcut list open (hover "more") and/or sample controller
+/// shortcuts (hover "pads", "pads-more"; only in the picture, nothing is saved).
 pub unsafe fn render_png(out: &str, tab: u8, hover: &str) {
+    if hover.starts_with("pads") {
+        use config::*;
+        let b = &mut app().cfg.binds;
+        b[0][1] = Bind::pad(DEV_PS, &[5, 2]).unwrap();
+        b[0][2] = Bind::pad(DEV_XBOX, &[5, 1]).unwrap();
+        b[0][3] = Bind::pad(DEV_DECK, &[3]).unwrap();
+        b[0][4] = Bind::pad(0x0F0D_00C1, &[5, PAD_UP]).unwrap();
+        b[0][5] = Bind::new(M_CTRL, 0x05);
+        b[1][0] = Bind::pad(DEV_PS, &[9, 4]).unwrap();
+        b[2][0] = Bind::pad(DEV_XBOX, &[9, 3]).unwrap();
+        b[4][1] = Bind::pad(DEV_STEAM, &[12, PAD_DOWN]).unwrap();
+        b[5][0] = Bind::pad(DEV_PS, &[1, 3, 13]).unwrap();
+    }
     let cls = wz("AperturePreview");
     let wc = WNDCLASSW { lpfnWndProc: Some(DefWindowProcW), hInstance: app().hinst, lpszClassName: cls.as_ptr(), ..std::mem::zeroed() };
     RegisterClassW(&wc);
@@ -485,6 +536,8 @@ pub unsafe fn render_png(out: &str, tab: u8, hover: &str) {
         autostart: false,
         tab,
         recording: None,
+        expand: hover.ends_with("more").then_some(0),
+        devices: vec!["DualSense Wireless Controller".into(), "Stream Deck MK.2".into()],
         edit: (hover == "edit").then(|| Edit { field: Field::ReplayFps, text: "75".into(), fresh: false }),
         confirm: None,
         page: (hover == "advanced") as u8,
@@ -509,15 +562,16 @@ pub unsafe fn refresh() {
     }
 }
 
-/// The keyboard hook captured a combination for the shortcut being edited.
-pub unsafe fn on_recorded(packed: usize) {
+/// The keyboard / mouse hook or a controller captured a shortcut for the slot being edited.
+pub unsafe fn on_recorded(b: config::Bind) {
     let Some(st) = SET.try_get() else { return };
-    hook::RECORD.store(false, std::sync::atomic::Ordering::SeqCst);
+    hook::set_recording(false);
     let Some((a, s)) = st.recording.take() else { return };
-    let b = config::Bind::new(((packed >> 16) & 0xFF) as u8, (packed & 0xFFFF) as u16);
     let cfg = &mut app().cfg;
     let mut changed = false;
-    if b.mods == 0 && b.vk == 0x1B {
+    if b.is_pad() {
+        set_bind(a, s, b);
+    } else if b.mods == 0 && b.vk == 0x1B {
         // Esc: cancel
     } else if b.mods == 0 && (b.vk == 0x08 || b.vk == 0x2E) {
         cfg.binds[a][s] = config::Bind::NONE;
@@ -549,11 +603,7 @@ unsafe fn set_bind(a: usize, s: usize, b: config::Bind) {
 
 unsafe fn save_binds() {
     let cfg = &mut app().cfg;
-    for row in cfg.binds.iter_mut() {
-        if !row[0].is_set() && row[1].is_set() {
-            row.swap(0, 1);
-        }
-    }
+    config::tidy_binds(&mut cfg.binds);
     cfg.save();
     config::apply_binds(cfg);
     app::refresh_tray();
@@ -608,7 +658,7 @@ impl Settings {
 
     unsafe fn stop_recording(&mut self) {
         if self.recording.take().is_some() {
-            hook::RECORD.store(false, std::sync::atomic::Ordering::SeqCst);
+            hook::set_recording(false);
         }
     }
 
@@ -837,33 +887,42 @@ impl Settings {
         g.text("Click a capture to copy it again  ·  right-click to open", rx, H - 30.0, rwid - 70.0, 20.0, 11.0, p.text3, 0);
     }
 
+    fn slot_state(&self, a: usize, s: usize) -> u8 {
+        if self.recording == Some((a, s)) {
+            2
+        } else if app().cfg.binds[a][s].is_set() {
+            0
+        } else {
+            1
+        }
+    }
+
     fn paint_keys(&self, g: &Gfx, items: &mut Vec<(Hit, [f32; 4])>, rx: f32, py: f32, rwid: f32, ph: f32) {
+        if let Some(a) = self.expand {
+            return self.paint_keys_all(g, items, a, rx, py, rwid, ph);
+        }
         let cfg = &app().cfg;
         let p = pal();
         let hv = self.hover;
-        let ics = [Icon::Region, Icon::Free, Icon::Full, Icon::Copy, Icon::Record, Icon::Undo];
         let clip_sub = format!("Last {}", config::fmt_secs(cfg.replay_secs));
         let subs = ["Drag a box", "Draw any shape", "One monitor", "All screens, instantly", "Start / stop", clip_sub.as_str()];
-        let (kw, kh) = (80.0, 28.0);
-        let name_w = rwid - 46.0 - 14.0 - kw * 2.0 - 6.0 - 8.0;
+        let (kw, kh, mw, gap) = (77.0, 28.0, 20.0, 4.0);
+        let more_x = rx + rwid - 10.0 - mw;
+        let slot_x = [more_x - gap * 2.0 - kw * 2.0, more_x - gap - kw];
+        let tx = rx + 40.0;
+        let name_w = slot_x[0] - tx - 3.0;
         for a in 0..6 {
             let y = py + 6.0 + a as f32 * 46.0;
-            icons::draw(g, ics[a], rx + 14.0, y + 12.0, 22.0);
-            g.text(config::ACTION_NAMES[a], rx + 46.0, y + 6.0, name_w, 18.0, 12.5, p.text, SEMI);
-            g.text(subs[a], rx + 46.0, y + 24.0, name_w, 15.0, 10.5, p.text3, 0);
-            for s in 0..2 {
-                let x = rx + rwid - 14.0 - (2 - s) as f32 * kw - (1 - s) as f32 * 6.0;
-                let b = cfg.binds[a][s];
-                let state = if self.recording == Some((a, s)) {
-                    2
-                } else if b.is_set() {
-                    0
-                } else {
-                    1
-                };
-                keycap(g, x, y + 9.0, kw, kh, &b.name(), state, hv == Some(Hit::Bind(a, s)));
+            icons::draw(g, KEY_ICONS[a], rx + 10.0, y + 12.0, 22.0);
+            g.text(config::ACTION_NAMES[a], tx, y + 6.0, name_w, 18.0, 12.5, p.text, SEMI);
+            g.text(subs[a], tx, y + 24.0, name_w, 15.0, 10.5, p.text3, 0);
+            for (s, x) in slot_x.into_iter().enumerate() {
+                keycap(g, x, y + 9.0, kw, kh, &cfg.binds[a][s], self.slot_state(a, s), hv == Some(Hit::Bind(a, s)), false);
                 items.push((Hit::Bind(a, s), [x, y + 9.0, kw, kh]));
             }
+            let extra = config::bind_count(&cfg.binds[a]).saturating_sub(2);
+            more_button(g, more_x, y + 9.0, mw, kh, extra, hv == Some(Hit::More(a)));
+            items.push((Hit::More(a), [more_x, y + 9.0, mw, kh]));
             if a < 5 {
                 g.line(rx + 14.0, y + 46.0, rx + rwid - 14.0, y + 46.0, p.divider, 1.0);
             }
@@ -871,7 +930,7 @@ impl Settings {
         let ty = py + 6.0 + 6.0 * 46.0 + 6.0;
         if cfg.override_keys {
             g.text(
-                "Click a key, then press the shortcut you want. Backspace removes it, Esc cancels. Keys without Ctrl, Alt or Win work too, after a warning.",
+                "Click a key, then press a shortcut: keys, mouse side buttons or controller buttons. Backspace removes it, Esc cancels. ••• holds up to 6 per action.",
                 rx + 16.0,
                 ty,
                 rwid - 32.0,
@@ -893,6 +952,59 @@ impl Settings {
         toggle(g, rx + 14.0, py + ph - 38.0, cfg.warn_plain);
         g.text("Warn about single keys", rx + 66.0, py + ph - 40.0, wr[2] - 60.0, 28.0, 11.5, p.text, 0);
         items.push((Hit::WarnPlain, wr));
+    }
+
+    /// Every shortcut of one action (opened with its ••• button), with room to add more.
+    fn paint_keys_all(&self, g: &Gfx, items: &mut Vec<(Hit, [f32; 4])>, a: usize, rx: f32, py: f32, rwid: f32, ph: f32) {
+        let cfg = &app().cfg;
+        let p = pal();
+        let hv = self.hover;
+        let back = [rx + 12.0, py + 12.0, 28.0, 28.0];
+        pill(g, back[0], back[1], back[2], back[3], "‹", false, hv == Some(Hit::KeysBack));
+        items.push((Hit::KeysBack, back));
+        icons::draw(g, KEY_ICONS[a], rx + 50.0, py + 15.0, 22.0);
+        g.text(config::ACTION_NAMES[a], rx + 82.0, py + 9.0, rwid - 96.0, 18.0, 13.5, p.text, SEMI);
+        let n = config::bind_count(&cfg.binds[a]);
+        let sub = match n {
+            0 => "No shortcuts yet".to_string(),
+            1 => "1 shortcut".to_string(),
+            _ => format!("{n} shortcuts · any of them works"),
+        };
+        g.text(&sub, rx + 82.0, py + 28.0, rwid - 96.0, 15.0, 10.5, p.text3, 0);
+        g.line(rx + 14.0, py + 52.0, rx + rwid - 14.0, py + 52.0, p.divider, 1.0);
+
+        const ROW: f32 = 36.0;
+        let (kx, kh) = (rx + 36.0, 30.0);
+        let kw = rwid - (kx - rx) - 14.0 - 34.0;
+        for s in 0..(n + 1).min(SLOTS) {
+            let y = py + 62.0 + s as f32 * ROW;
+            g.text(&(s + 1).to_string(), rx + 12.0, y, 20.0, kh, 11.0, p.text3, SEMI | CENTER);
+            let b = cfg.binds[a][s];
+            keycap(g, kx, y, kw, kh, &b, self.slot_state(a, s), hv == Some(Hit::Bind(a, s)), true);
+            items.push((Hit::Bind(a, s), [kx, y, kw, kh]));
+            if b.is_set() {
+                let r = [kx + kw + 6.0, y + 1.0, 28.0, 28.0];
+                pill(g, r[0], r[1], r[2], r[3], "×", false, hv == Some(Hit::Remove(a, s)));
+                items.push((Hit::Remove(a, s), r));
+            }
+        }
+        if n >= SLOTS {
+            g.text(&format!("That's the most an action can have ({SLOTS})."), kx, py + 62.0 + SLOTS as f32 * ROW - 2.0, kw, 16.0, 10.5, p.text3, 0);
+        }
+
+        let fy = py + 62.0 + SLOTS as f32 * ROW + 20.0;
+        g.text(
+            "Keys, mouse side buttons, Xbox and PlayStation pads, Stream Deck keys and other gamepads. For a combo, hold one controller button and press another (games still see the press).",
+            rx + 16.0,
+            fy,
+            rwid - 32.0,
+            44.0,
+            10.0,
+            p.text3,
+            WRAP,
+        );
+        let list = if self.devices.is_empty() { "No controllers found. Plug one in, then add a shortcut.".to_string() } else { format!("Connected: {}", self.devices.join("  ·  ")) };
+        g.text(&list, rx + 16.0, py + ph - 30.0, rwid - 32.0, 20.0, 10.5, if self.devices.is_empty() { p.text3 } else { p.text2 }, SEMI);
     }
 
     fn paint_recording(&self, g: &Gfx, items: &mut Vec<(Hit, [f32; 4])>, rx: f32, py: f32, rwid: f32) {
@@ -1319,7 +1431,19 @@ impl Settings {
             self.commit_edit();
         }
         match hit {
-            Hit::Tab(t) => self.tab = t,
+            Hit::Tab(t) => {
+                self.tab = t;
+                self.expand = None;
+            }
+            Hit::More(i) => {
+                self.expand = Some(i);
+                self.devices = crate::pad::connected();
+            }
+            Hit::KeysBack => self.expand = None,
+            Hit::Remove(i, s) => {
+                a.cfg.binds[i][s] = config::Bind::NONE;
+                save_binds();
+            }
             Hit::Gear => self.page = 1 - self.page,
             Hit::Back => self.page = 0,
             Hit::BarUp(i) if i > 0 => a.cfg.bar.swap(i, i - 1),
@@ -1349,7 +1473,10 @@ impl Settings {
             Hit::Bind(i, s) => {
                 if was != Some((i, s)) {
                     self.recording = Some((i, s));
-                    hook::RECORD.store(true, std::sync::atomic::Ordering::SeqCst);
+                    hook::set_recording(true);
+                    if self.expand.is_some() {
+                        self.devices = crate::pad::connected();
+                    }
                 }
             }
             Hit::WarnPlain => a.cfg.warn_plain = !a.cfg.warn_plain,
@@ -1610,6 +1737,8 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 } else if st.page == 1 {
                     st.page = 0; // and leaves Advanced settings before closing
                     InvalidateRect(h, null(), 0);
+                } else if st.expand.take().is_some() {
+                    InvalidateRect(h, null(), 0); // and a full shortcut list
                 } else {
                     DestroyWindow(h);
                 }

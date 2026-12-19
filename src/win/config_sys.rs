@@ -31,10 +31,12 @@ pub fn key_label(vk: u16) -> Option<String> {
     }
 }
 
-/// Push the shortcuts to the keyboard hook and keep Windows' own PrtSc handler out of the way.
+/// Push the shortcuts to the keyboard / mouse hook and the controller listener, and
+/// keep Windows' own PrtSc handler out of the way.
 pub fn apply_binds(c: &Config) {
-    crate::hook::set_binds(&c.binds);
+    // first: the controller listener decides from it whether to run at all
     crate::hook::OVERRIDE.store(c.override_keys, std::sync::atomic::Ordering::SeqCst);
+    crate::hook::set_binds(&c.binds);
     // only the installed copy touches the Windows setting (portable/dev runs leave it alone)
     if crate::install::running_from_install_dir() {
         set_windows_prtsc(!windows_prtsc_wanted_off(c));

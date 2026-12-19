@@ -274,11 +274,7 @@ fn set_bind(cfg: &mut Config, a: usize, s: usize, b: Bind) {
         }
     }
     cfg.binds[a][s] = b;
-    for row in cfg.binds.iter_mut() {
-        if !row[0].is_set() && row[1].is_set() {
-            row.swap(0, 1);
-        }
-    }
+    config::tidy_binds(&mut cfg.binds);
     cfg.save();
 }
 

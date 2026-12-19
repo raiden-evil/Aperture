@@ -8,8 +8,9 @@ pub struct Config {
     pub save: bool,
     pub folder: String,
     pub override_keys: bool,
-    /// [action][slot]; actions: 0 region, 1 freeform, 2 full screen, 3 instant capture, 4 record, 5 save clip
-    pub binds: [[Bind; 2]; 6],
+    /// [action][slot]; actions: 0 region, 1 freeform, 2 full screen, 3 instant capture, 4 record, 5 save clip.
+    /// Set shortcuts come first in each row (see `tidy_binds`).
+    pub binds: [[Bind; SLOTS]; 6],
     /// ask before accepting a shortcut without Ctrl, Alt or Win
     pub warn_plain: bool,
     pub theme: u8,
@@ -138,31 +139,102 @@ pub const M_ALT: u8 = 8;
 pub const ACTION_NAMES: [&str; 6] = ["Region", "Freeform", "Full screen", "Instant capture", "Record video", "Save replay clip"];
 const ACTION_KEYS: [&str; 6] = ["keys_region", "keys_free", "keys_full", "keys_instant", "keys_record", "keys_clip"];
 
-/// A global shortcut: modifier mask + virtual key (vk 0 = unset).
+/// Shortcuts per action: two show in the list, the rest under "more".
+pub const SLOTS: usize = 6;
+
+/// Controller / button-device families a shortcut can come from (`Bind::dev`).
+/// Any other value is a USB vendor and product id (`vid << 16 | pid`): one model of
+/// a generic gamepad, joystick or button box.
+pub const DEV_XBOX: u32 = 1; // anything XInput: Xbox pads, and pads Steam or DS4Windows present as one
+pub const DEV_PS: u32 = 2; // Sony DualShock 4 / DualSense (any model, USB or Bluetooth)
+pub const DEV_DECK: u32 = 3; // Elgato Stream Deck (any model)
+pub const DEV_STEAM: u32 = 4; // Valve Steam Controller
+
+/// Controller button codes: HID buttons are 1..=128; the d-pad (or hat switch) is these.
+pub const PAD_UP: u8 = 0xF0;
+pub const PAD_RIGHT: u8 = 0xF1;
+pub const PAD_DOWN: u8 = 0xF2;
+pub const PAD_LEFT: u8 = 0xF3;
+
+/// A global shortcut. Keyboard (and mouse side buttons): modifier mask + virtual
+/// key. Controllers and button boxes: the device family and up to three buttons
+/// held together (sorted, 0 = unused). Unset when both vk and dev are 0.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Bind {
     pub mods: u8,
     pub vk: u16,
+    pub dev: u32,
+    pub btn: [u8; 3],
 }
 
 impl Bind {
-    pub const NONE: Bind = Bind { mods: 0, vk: 0 };
+    pub const NONE: Bind = Bind { mods: 0, vk: 0, dev: 0, btn: [0; 3] };
     pub const fn new(mods: u8, vk: u16) -> Bind {
-        Bind { mods, vk }
+        Bind { mods, vk, dev: 0, btn: [0; 3] }
+    }
+    /// A controller chord; `None` without buttons.
+    pub fn pad(dev: u32, buttons: &[u8]) -> Option<Bind> {
+        let mut btn = [0u8; 3];
+        let mut n = 0;
+        for &b in buttons {
+            if b != 0 && n < 3 && !btn[..n].contains(&b) {
+                btn[n] = b;
+                n += 1;
+            }
+        }
+        btn[..n].sort_unstable();
+        (n > 0 && dev != 0).then_some(Bind { mods: 0, vk: 0, dev, btn })
     }
     pub fn is_set(&self) -> bool {
-        self.vk != 0
+        self.vk != 0 || self.is_pad()
+    }
+    pub fn is_pad(&self) -> bool {
+        self.dev != 0 && self.btn[0] != 0
+    }
+    /// Mouse side buttons are bound like keys (with their virtual-key codes).
+    pub fn is_mouse(&self) -> bool {
+        !self.is_pad() && matches!(self.vk, 0x05 | 0x06)
+    }
+    /// The controller buttons in the chord.
+    pub fn buttons(&self) -> impl Iterator<Item = u8> + '_ {
+        self.btn.iter().copied().filter(|b| *b != 0)
+    }
+    /// The buttons in reading order: on known pads the ones you hold (shoulders,
+    /// menu buttons) before the d-pad and the face buttons, as in "L1+Cross".
+    pub fn buttons_shown(&self) -> Vec<u8> {
+        let mut v: Vec<u8> = self.buttons().collect();
+        if matches!(self.dev, DEV_XBOX | DEV_PS | DEV_STEAM) {
+            v.sort_by_key(|b| match b {
+                1..=4 => 2,
+                PAD_UP..=PAD_LEFT => 1,
+                _ => 0,
+            });
+        }
+        v
     }
     /// True when the shortcut can't get in the way of typing: it uses Ctrl, Alt or
-    /// Win, or a key nobody types with (PrtSc, F-keys, Pause, ScrLk). Other keys are
-    /// allowed too, after a warning.
+    /// Win, or a key nobody types with (PrtSc, F-keys, Pause, ScrLk, media keys,
+    /// mouse side buttons), or it's on a controller. Other keys are allowed too,
+    /// after a warning.
     pub fn valid(&self) -> bool {
-        let special = matches!(self.vk, 0x2C | 0x13 | 0x91 | 0x70..=0x87);
+        if self.is_pad() || self.is_mouse() {
+            return true;
+        }
+        let special = matches!(self.vk, 0x2C | 0x13 | 0x91 | 0x70..=0x87 | 0xA6..=0xB7);
         self.vk != 0 && (special || self.mods & (M_WIN | M_CTRL | M_ALT) != 0)
     }
     pub fn name(&self) -> String {
         if !self.is_set() {
             return String::new();
+        }
+        if self.is_pad() {
+            let names: Vec<String> = self.buttons_shown().into_iter().map(|b| pad_button_name(self.dev, b)).collect();
+            let joined = names.join("+");
+            return match self.dev {
+                DEV_DECK => format!("Stream Deck {joined}"),
+                DEV_XBOX | DEV_PS | DEV_STEAM => joined,
+                _ => format!("Controller {joined}"),
+            };
         }
         let mut parts: Vec<String> = Vec::new();
         for (m, n) in [(M_WIN, SUPER_NAME), (M_CTRL, "Ctrl"), (M_ALT, "Alt"), (M_SHIFT, "Shift")] {
@@ -173,6 +245,61 @@ impl Bind {
         parts.push(key_name(self.vk));
         parts.join("+")
     }
+    /// "pad:<dev hex>:<button>+<button>" for controllers, "mods:vk" for keys.
+    fn to_ini(self) -> String {
+        if self.is_pad() {
+            let b: Vec<String> = self.buttons().map(|b| b.to_string()).collect();
+            format!("pad:{:x}:{}", self.dev, b.join("+"))
+        } else {
+            format!("{}:{}", self.mods, self.vk)
+        }
+    }
+    fn from_ini(t: &str) -> Bind {
+        let t = t.trim();
+        if let Some(rest) = t.strip_prefix("pad:") {
+            let Some((dev, btns)) = rest.split_once(':') else { return Bind::NONE };
+            let Ok(dev) = u32::from_str_radix(dev, 16) else { return Bind::NONE };
+            let b: Vec<u8> = btns.split('+').filter_map(|x| x.parse().ok()).collect();
+            return Bind::pad(dev, &b).unwrap_or(Bind::NONE);
+        }
+        match t.split_once(':') {
+            Some((m, k)) => Bind::new(m.parse().unwrap_or(0), k.parse().unwrap_or(0)),
+            None => Bind::NONE,
+        }
+    }
+}
+
+/// What a controller button is called on the device it came from.
+pub fn pad_button_name(dev: u32, b: u8) -> String {
+    match b {
+        PAD_UP => return "Up".into(),
+        PAD_RIGHT => return "Right".into(),
+        PAD_DOWN => return "Down".into(),
+        PAD_LEFT => return "Left".into(),
+        _ => {}
+    }
+    let named: &[&str] = match dev {
+        DEV_XBOX => &["A", "B", "X", "Y", "LB", "RB", "LT", "RT", "View", "Menu", "LS", "RS", "Xbox"],
+        DEV_PS => &["Square", "Cross", "Circle", "Triangle", "L1", "R1", "L2", "R2", "Share", "Options", "L3", "R3", "PS", "Touchpad", "Mute"],
+        DEV_STEAM => &["A", "B", "X", "Y", "LB", "RB", "LT", "RT", "Back", "Start", "Steam", "L grip", "R grip", "L pad", "R pad", "Stick"],
+        DEV_DECK => return format!("Key {b}"),
+        _ => &[],
+    };
+    named.get(b as usize - 1).map(|s| s.to_string()).unwrap_or_else(|| format!("Button {b}"))
+}
+
+/// Keeps every action's set shortcuts first, in order, with the empty slots after.
+pub fn tidy_binds(binds: &mut [[Bind; SLOTS]; 6]) {
+    for row in binds.iter_mut() {
+        let set: Vec<Bind> = row.iter().copied().filter(Bind::is_set).collect();
+        *row = [Bind::NONE; SLOTS];
+        row[..set.len()].copy_from_slice(&set);
+    }
+}
+
+/// Number of shortcuts an action has.
+pub fn bind_count(row: &[Bind; SLOTS]) -> usize {
+    row.iter().filter(|b| b.is_set()).count()
 }
 
 pub fn key_name(vk: u16) -> String {
@@ -203,29 +330,46 @@ pub fn key_name(vk: u16) -> String {
         0x6D => "Num-",
         0x6E => "Num.",
         0x6F => "Num/",
+        0x05 => "Mouse 4",
+        0x06 => "Mouse 5",
+        0xA6 => "Browser Back",
+        0xA7 => "Browser Fwd",
+        0xAD => "Mute",
+        0xAE => "Vol-",
+        0xAF => "Vol+",
+        0xB0 => "Next track",
+        0xB1 => "Prev track",
+        0xB2 => "Stop media",
+        0xB3 => "Play/Pause",
+        0xB4 => "Mail key",
+        0xB5 => "Media key",
+        0xB6 => "App 1",
+        0xB7 => "App 2",
         _ => return key_label(vk).unwrap_or_else(|| format!("Key {vk}")),
     };
     s.into()
 }
 
-pub const DEFAULT_BINDS: [[Bind; 2]; 6] = [
-    [Bind::new(M_WIN | M_SHIFT, 0x53), Bind::new(0, 0x2C)], // Win+Shift+S, PrtSc
-    [Bind::new(M_SHIFT, 0x2C), Bind::NONE],                 // Shift+PrtSc
-    [Bind::NONE, Bind::NONE],                               // (unset)
-    [Bind::new(M_CTRL, 0x2C), Bind::new(M_WIN, 0x2C)],      // Ctrl+PrtSc, Win+PrtSc
-    [Bind::new(M_WIN | M_ALT, 0x52), Bind::NONE],          // Win+Alt+R (like Game Bar)
-    [Bind::new(M_WIN | M_ALT, 0x47), Bind::NONE],          // Win+Alt+G (like Game Bar)
+const fn row(a: Bind, b: Bind) -> [Bind; SLOTS] {
+    let mut r = [Bind::NONE; SLOTS];
+    r[0] = a;
+    r[1] = b;
+    r
+}
+pub const DEFAULT_BINDS: [[Bind; SLOTS]; 6] = [
+    row(Bind::new(M_WIN | M_SHIFT, 0x53), Bind::new(0, 0x2C)), // Win+Shift+S, PrtSc
+    row(Bind::new(M_SHIFT, 0x2C), Bind::NONE),                 // Shift+PrtSc
+    row(Bind::NONE, Bind::NONE),                               // (unset)
+    row(Bind::new(M_CTRL, 0x2C), Bind::new(M_WIN, 0x2C)),      // Ctrl+PrtSc, Win+PrtSc
+    row(Bind::new(M_WIN | M_ALT, 0x52), Bind::NONE),          // Win+Alt+R (like Game Bar)
+    row(Bind::new(M_WIN | M_ALT, 0x47), Bind::NONE),          // Win+Alt+G (like Game Bar)
 ];
 
-fn parse_binds(v: &str) -> [Bind; 2] {
-    let mut out = [Bind::NONE; 2];
-    for (i, part) in v.split(',').take(2).enumerate() {
-        if let Some((m, k)) = part.trim().split_once(':') {
-            let b = Bind::new(m.parse().unwrap_or(0), k.parse().unwrap_or(0));
-            if b.is_set() {
-                out[i] = b;
-            }
-        }
+fn parse_binds(v: &str) -> [Bind; SLOTS] {
+    let mut out = [Bind::NONE; SLOTS];
+    let set = v.split(',').map(Bind::from_ini).filter(Bind::is_set);
+    for (slot, b) in out.iter_mut().zip(set) {
+        *slot = b;
     }
     out
 }
@@ -347,8 +491,11 @@ impl Config {
             b(self.warn_plain)
         );
         for (i, k) in ACTION_KEYS.iter().enumerate() {
-            let [a, c] = self.binds[i];
-            s += &format!("{k}={}:{},{}:{}\n", a.mods, a.vk, c.mods, c.vk);
+            // always at least two entries ("0:0" = empty), as older versions expect
+            let row = &self.binds[i];
+            let n = bind_count(row).max(2);
+            let parts: Vec<String> = row[..n].iter().map(|b| b.to_ini()).collect();
+            s += &format!("{k}={}\n", parts.join(","));
         }
         let bar: Vec<&str> = self.bar.iter().map(|i| BAR_KEYS[*i as usize]).collect();
         let off: Vec<&str> = (0..BAR_TOOLS).filter(|i| !self.tool_on(*i)).map(|i| BAR_KEYS[i as usize]).collect();
@@ -379,4 +526,54 @@ pub fn hex(c: u32) -> String {
 
 fn join(dir: &str, name: &str) -> String {
     std::path::Path::new(dir).join(name).to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binds_round_trip_through_settings_ini() {
+        let row = [
+            Bind::new(M_WIN | M_SHIFT, 0x53),
+            Bind::pad(DEV_PS, &[2, 5]).unwrap(),
+            Bind::pad(0x0F0D_00C1, &[PAD_UP, 7, 7]).unwrap(),
+            Bind::new(M_CTRL, 0x05),
+            Bind::NONE,
+            Bind::NONE,
+        ];
+        let text: Vec<String> = row[..4].iter().map(|b| b.to_ini()).collect();
+        assert_eq!(text[1], "pad:2:2+5");
+        assert_eq!(parse_binds(&text.join(",")), row);
+        // a duplicate button is dropped and the chord is sorted
+        assert_eq!(row[2].btn, [7, PAD_UP, 0]);
+    }
+
+    #[test]
+    fn old_and_foreign_entries() {
+        // what older versions wrote: two "mods:vk" slots, "0:0" when empty
+        let b = parse_binds("0:0,12:83");
+        assert_eq!(b[0], Bind::new(12, 83));
+        assert!(!b[1].is_set());
+        // garbage and unknown entries are skipped, not misread
+        let b = parse_binds("pad:zz:1,pad:2:,hello,8:71");
+        assert_eq!(b[0], Bind::new(8, 71));
+        assert!(!b[1].is_set());
+    }
+
+    #[test]
+    fn names_and_validity() {
+        let ps = Bind::pad(DEV_PS, &[2, 5]).unwrap();
+        assert_eq!(ps.name(), "L1+Cross");
+        assert!(ps.valid());
+        assert_eq!(Bind::pad(DEV_DECK, &[3]).unwrap().name(), "Stream Deck Key 3");
+        assert_eq!(Bind::new(0, 0x06).name(), "Mouse 5");
+        assert!(Bind::new(0, 0x06).valid());
+        assert!(!Bind::new(0, 0x41).valid());
+        let mut binds = DEFAULT_BINDS;
+        binds[2][4] = ps;
+        tidy_binds(&mut binds);
+        assert_eq!(binds[2][0], ps);
+        assert_eq!(bind_count(&binds[2]), 1);
+    }
 }

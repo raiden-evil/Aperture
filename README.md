@@ -71,10 +71,18 @@ Windows' own screenshot shortcuts come back. Screenshots you saved are kept.
 
 ## Shortcuts
 
-All shortcuts can be changed in **Settings → Shortcuts**. Each action has two slots.
+All shortcuts can be changed in **Settings → Shortcuts**. Each action shows two slots; its **•••** button opens the full list, with room for up to six.
 Click a key box and press the new combination: Backspace removes a shortcut and Esc cancels.
 Shortcuts without Ctrl, Alt or Win (like a plain letter) are allowed after a warning, since they fire even while you type elsewhere. You can turn the warning off in the Shortcuts tab. PrtSc and the F-keys never ask.
 **Full screen** (the monitor under the cursor, with editing) has no shortcut by default.
+
+**Other devices (Windows).** A shortcut can also be:
+
+- a **mouse side button** (Mouse 4 / 5), with or without Ctrl, Alt, Shift or Win;
+- a **controller button or combo**: Xbox controllers (and any pad that Steam Input or DS4Windows presents as one), DualShock 4 and DualSense over USB or Bluetooth, the Steam Controller, Stream Deck keys, and other gamepads, joysticks and button boxes. For a combo, hold one button and press another (e.g. L1 + ✕) so a game's normal controls don't set it off. Controller presses still reach the game;
+- a key sent by software, such as a Stream Deck or Streamlabs Deck "Hotkey" button, a Steam Input desktop-layout binding, or a macro tool. These count like real keys.
+
+Controller listening only runs while a controller shortcut is set.
 
 The defaults are:
 

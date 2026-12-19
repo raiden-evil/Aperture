@@ -5,20 +5,20 @@
 //!    Without the portal, users bind `aperture --region` etc. in their desktop's
 //!    keyboard settings (the command-line forwarding in `ipc` handles those).
 use super::{post, UserEvent};
-use crate::config::{Bind, M_ALT, M_CTRL, M_SHIFT, M_WIN};
+use crate::config::{Bind, M_ALT, M_CTRL, M_SHIFT, M_WIN, SLOTS};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::Mutex;
 
 /// region, freeform, full screen, instant, record, save clip
 pub const ACTIONS: usize = 6;
 
-static BINDS: Mutex<[[Bind; 2]; ACTIONS]> = Mutex::new([[Bind::NONE; 2]; ACTIONS]);
+static BINDS: Mutex<[[Bind; SLOTS]; ACTIONS]> = Mutex::new([[Bind::NONE; SLOTS]; ACTIONS]);
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static VERSION: AtomicU64 = AtomicU64::new(1);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static STATUS: Mutex<String> = Mutex::new(String::new());
 
-pub fn set(binds: &[[Bind; 2]], enabled: bool) {
+pub fn set(binds: &[[Bind; SLOTS]], enabled: bool) {
     let mut b = BINDS.lock().unwrap();
     for (dst, src) in b.iter_mut().zip(binds.iter()) {
         *dst = *src;
@@ -190,7 +190,7 @@ fn x11_thread() -> Result<(), String> {
                 let binds = *BINDS.lock().unwrap();
                 let mut failed = 0;
                 for (a, row) in binds.iter().enumerate() {
-                    for b in row.iter().filter(|b| b.is_set()) {
+                    for b in row.iter().filter(|b| b.is_set() && !b.is_pad()) {
                         let Some(kc) = keysym(b.vk).and_then(keycode_of) else { continue };
                         let m = x_mods(b.mods);
                         for l in LOCKS {
@@ -240,7 +240,7 @@ fn portal_thread() {
         let session = gs.create_session(Default::default()).await?;
         let binds = *BINDS.lock().unwrap();
         let names = crate::config::ACTION_NAMES;
-        let triggers: Vec<Option<String>> = binds.iter().map(|row| row.iter().find(|b| b.is_set()).and_then(trigger)).collect();
+        let triggers: Vec<Option<String>> = binds.iter().map(|row| row.iter().filter(|b| b.is_set()).find_map(trigger)).collect();
         let list: Vec<NewShortcut> =
             IDS.iter().enumerate().map(|(i, id)| NewShortcut::new(*id, format!("Aperture: {}", names[i])).preferred_trigger(triggers[i].as_deref())).collect();
         let bound = gs.bind_shortcuts(&session, &list, None, Default::default()).await?.response()?;

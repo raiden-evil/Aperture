@@ -318,7 +318,14 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         WM_BIND_RECORDED => {
-            settings::on_recorded(wp);
+            let b = if lp == crate::pad::FROM_PAD {
+                crate::pad::take_recorded()
+            } else {
+                Some(crate::config::Bind::new(((wp >> 16) & 0xFF) as u8, (wp & 0xFFFF) as u16))
+            };
+            if let Some(b) = b {
+                settings::on_recorded(b);
+            }
             0
         }
         WM_SHOW_SETTINGS => {
